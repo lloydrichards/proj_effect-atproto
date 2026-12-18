@@ -9,6 +9,11 @@
   "scripts": {
     "check": "bun run --if-present lint && bun run type-check && bun run --if-present infra:check",
     "type-check": "vp run -r type-check",
+    "infra:check": "tsc -p infra/tsconfig.json",
+    "stack:dev": "bun run --cwd packages/atproto build && bun infra/Dev.ts",
+    "stack:test": "EFFECT_ATPROTO_STACK_TEST=1 bun --env-file=\"$PWD/.alchemy/local.env\" run --cwd apps/client test:integration",
+    "stack:plan": "alchemy plan --stage staging",
+    "stack:deploy": "alchemy deploy --stage staging",
     "build": "vp run -r build",
     "dev": "vp run --filter \"./apps/*\" --filter \"./packages/atproto\" --parallel --no-cache dev",
     "clean": "vp cache clean && vp run --no-cache --filter \"./apps/**\" --filter \"./packages/**\" clean && git clean -xdf node_modules .cache dist tsconfig.tsbuildinfo",
@@ -22,16 +27,24 @@
     "prepare": "effect-tsgo patch --oxlint"
   },
   "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@atproto/crypto": "0.5.9",
     "@changesets/cli": "3.2.0",
+    "@cloudflare/workers-types": "5.20261117.1",
+    "@effect/platform-bun": "4.2.0",
+    "@effect/platform-node": "4.2.0",
     "@effect/tsgo": "0.74.1",
     "@oxlint/plugins": "1.93.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.0",
     "oxfmt": "^0.78.0",
     "oxlint": "1.93.0",
     "oxlint-tsgolint": "7.0.2006",
     "typescript": "7.0.2",
     "typescript-ast": "npm:typescript@6.0.3",
     "vite-plus": "1.6.0",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.0",
+    "@repo/storage": "workspace:*"
   },
   "engines": {
     "node": ">=24"
@@ -43,6 +56,7 @@
     "apps/relay",
     "packages/atproto",
     "packages/config-typescript",
-    "packages/domain"
+    "packages/domain",
+    "packages/storage"
   ]
 }

@@ -15,9 +15,10 @@
   "dependencies": {
     "@effect/platform-bun": "4.2.0",
     "@effect/sql-sqlite-bun": "4.2.0",
-    "effect-atproto": "workspace:*",
     "@repo/domain": "workspace:*",
-    "effect": "4.2.0"
+    "effect": "4.2.0",
+    "effect-atproto": "workspace:*",
+    "@repo/storage": "workspace:*"
   },
   "devDependencies": {
     "@atproto/crypto": "0.5.9",

@@ -1,0 +1,19 @@
+{
+  "name": "@repo/storage",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@repo/config-typescript": "workspace:*"
+  },
+  "exports": {
+    "./Database": "./src/Database.ts",
+    "./D1Protocol": "./src/D1Protocol.ts"
+  }
+}

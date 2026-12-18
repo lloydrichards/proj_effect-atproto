@@ -1,6 +1,7 @@
 /**
  * Signs repository updates and stores the head and public event in one transaction.
  */
+import { atomic } from "@repo/storage/Database";
 import { LexCbor, SignedRepo, Tid } from "effect-atproto";
 import { Commit } from "@repo/domain/RepoStream";
 import {
@@ -48,6 +49,8 @@ interface PostPage {
   readonly records: ReadonlyArray<StoredPost>;
   readonly cursor?: string;
 }
+
+const snapshotChunkSize = 1024 * 1024;
 
 const CommitBody = LexCbor.from(Commit.mapFields(Struct.omit(["seq"])));
 const decodeCommitBody = Schema.decodeEffect(CommitBody);
@@ -112,6 +115,10 @@ export class PdsRepository extends Context.Service<
           seq INTEGER PRIMARY KEY AUTOINCREMENT,
           body BLOB NOT NULL
         ) STRICT`;
+        yield* sql`CREATE TABLE IF NOT EXISTS pds_repo_snapshot (
+          part INTEGER PRIMARY KEY,
+          body BLOB NOT NULL
+        ) STRICT`;
         yield* sql`INSERT INTO pds_repo (id, did, signer) VALUES (1, ${did}, ${signer})
           ON CONFLICT (id) DO NOTHING`;
 
@@ -128,15 +135,50 @@ export class PdsRepository extends Context.Service<
         }
 
         const readHead = Effect.gen(function* () {
-          const [head] =
-            yield* sql<Head>`SELECT cid, car FROM pds_repo WHERE id = 1`;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const [head] = yield* sql<{
+              cid: string | null;
+            }>`SELECT cid FROM pds_repo WHERE id = 1`;
 
-          if (!head)
-            return yield* new RepositoryError({
-              cause: new Error("Repository head is missing."),
-            });
+            if (!head)
+              return yield* new RepositoryError({
+                cause: new Error("Repository head is missing."),
+              });
 
-          return head;
+            const chunks: Array<Uint8Array> = [];
+
+            for (let part = 0; ; part++) {
+              const [row] = yield* sql<{
+                body: Uint8Array | ArrayBuffer | null;
+              }>`
+                SELECT COALESCE(chunk.body, substr(repo.car, ${part * snapshotChunkSize + 1}, ${snapshotChunkSize})) AS body
+                FROM pds_repo AS repo
+                LEFT JOIN pds_repo_snapshot AS chunk ON chunk.part = ${part}
+                WHERE repo.id = 1 AND repo.cid IS ${head.cid}
+              `;
+
+              if (!row?.body?.byteLength) break;
+
+              chunks.push(
+                row.body instanceof ArrayBuffer
+                  ? new Uint8Array(row.body)
+                  : row.body,
+              );
+            }
+
+            const [unchanged] =
+              yield* sql`SELECT 1 FROM pds_repo WHERE id = 1 AND cid IS ${head.cid}`;
+
+            if (unchanged)
+              return {
+                cid: head.cid,
+                car: chunks.length ? Buffer.concat(chunks) : null,
+              };
+          }
+
+          return yield* new RepositoryError({
+            cause: new Error("Repository head kept changing."),
+          });
         }).pipe(
           Effect.catchTag("SqlError", (cause) =>
             Effect.fail(new RepositoryError({ cause })),
@@ -144,6 +186,7 @@ export class PdsRepository extends Context.Service<
         );
 
         const open = (head: Head) => repository.open(did, head.car, head.cid);
+
         const readSnapshot = readHead.pipe(Effect.flatMap(open));
 
         const create = Effect.fn("PdsRepository.create")(
@@ -168,19 +211,33 @@ export class PdsRepository extends Context.Service<
               tids,
             );
 
-            // The head is visible only if the corresponding sequence was committed.
-            yield* sql.withTransaction(
-              Effect.gen(function* () {
-                const updated = yield* sql<{ cid: string }>`
-              UPDATE pds_repo SET cid = ${staged.result.commit.cid}, car = ${staged.snapshot}
-              WHERE id = 1 AND cid IS ${head.cid} RETURNING cid
-            `;
+            const stillAtHead = sql`EXISTS (SELECT 1 FROM pds_repo WHERE id = 1 AND cid IS ${head.cid})`;
+            const chunks = [];
 
-                if (updated.length === 0)
-                  return yield* new WriteRejected({ code: "RepoBusy" });
-                yield* sql`INSERT INTO pds_repo_event (body) VALUES (${staged.event})`;
-              }),
-            );
+            for (
+              let offset = 0;
+              offset < staged.snapshot.byteLength;
+              offset += snapshotChunkSize
+            ) {
+              const chunk = staged.snapshot.subarray(
+                offset,
+                offset + snapshotChunkSize,
+              );
+
+              chunks.push(sql`INSERT INTO pds_repo_snapshot (part, body)
+                SELECT ${offset / snapshotChunkSize}, ${chunk} WHERE ${stillAtHead}`);
+            }
+
+            const updated = yield* atomic(sql, [
+              sql`DELETE FROM pds_repo_snapshot WHERE ${stillAtHead}`,
+              ...chunks,
+              sql`INSERT INTO pds_repo_event (body) SELECT ${staged.event} WHERE ${stillAtHead}`,
+              sql`UPDATE pds_repo SET cid = ${staged.result.commit.cid}, car = NULL
+                WHERE id = 1 AND cid IS ${head.cid} RETURNING cid`,
+            ]);
+
+            if (updated.at(-1)?.length === 0)
+              return yield* new WriteRejected({ code: "RepoBusy" });
 
             return staged.result;
           },
@@ -236,12 +293,19 @@ export class PdsRepository extends Context.Service<
 
         const next = Effect.fnUntraced(function* (after: number) {
           while (true) {
-            const [row] = yield* sql<{ seq: number; body: Uint8Array }>`
+            const [row] = yield* sql<{
+              seq: number;
+              body: Uint8Array | ArrayBuffer;
+            }>`
               SELECT seq, body FROM pds_repo_event WHERE seq > ${after} ORDER BY seq LIMIT 1
             `;
 
             if (row !== undefined) {
-              const body = yield* decodeCommitBody(row.body);
+              const body = yield* decodeCommitBody(
+                row.body instanceof ArrayBuffer
+                  ? new Uint8Array(row.body)
+                  : row.body,
+              );
 
               return { ...body, seq: row.seq };
             }

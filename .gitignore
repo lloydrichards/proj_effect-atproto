@@ -35,3 +35,6 @@ test-results
 result
 result-*
 .direnv/
+
+# Alchemy deployment and local credentials
+/.alchemy/

@@ -1,6 +1,7 @@
 import { parseDidKey } from "@atproto/crypto";
 import { BunHttpServer, BunRuntime } from "@effect/platform-bun";
 import { SqliteClient } from "@effect/sql-sqlite-bun";
+import { layerD1 } from "@repo/storage/Database";
 import { Identity, XrpcClient } from "effect-atproto";
 import {
   Array as Arr,
@@ -12,6 +13,7 @@ import {
   Schema,
 } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServerResponse } from "effect/http";
+import type { SqlClient, SqlError } from "effect/sql";
 import { Socket } from "effect/socket";
 import { ingestion, RelayRoutes } from "./Relay.js";
 import { RelayStore } from "./Store.js";
@@ -107,12 +109,20 @@ const main = Effect.gen(function* () {
       message: "The Relay requires distinct origins and account DIDs.",
     });
 
-  const database = yield* Config.NonEmptyString("RELAY_DB");
+  const databaseUrl = yield* Config.option(
+    Config.NonEmptyString("ATPROTO_D1_URL"),
+  );
+
+  const storage: Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> =
+    Option.isSome(databaseUrl)
+      ? layerD1(databaseUrl.value)
+      : SqliteClient.layer({
+          filename: yield* Config.NonEmptyString("RELAY_DB"),
+        });
+
   const sources = [a, b];
 
-  const store = RelayStore.layer(sources).pipe(
-    Layer.provide(SqliteClient.layer({ filename: database })),
-  );
+  const store = RelayStore.layer(sources).pipe(Layer.provide(storage));
 
   const upstream = ingestion(sources).pipe(
     Layer.provide(XrpcClient.layer.pipe(Layer.provide(FetchHttpClient.layer))),

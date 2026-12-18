@@ -1,5 +1,5 @@
 import { Secp256k1Keypair } from "@atproto/crypto";
-import { Array as Arr } from "effect";
+import { Array as Arr, Config, Effect, Option } from "effect";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,7 +94,57 @@ async function startPds(
   };
 }
 
-export async function startStack(mode: "direct" | "forwarded" | "https") {
+function setting(name: string) {
+  return Option.getOrUndefined(
+    Effect.runSync(Config.option(Config.String(name))),
+  );
+}
+
+function connectToStack() {
+  const base = Number(setting("STACK_PORT") ?? "13000");
+  const client = setting("STACK_CLIENT_ORIGIN") ?? origin(base);
+
+  const account = (side: "A" | "B", port: number) => {
+    const pds =
+      setting(`STACK_PDS_${side}_ORIGIN`) ?? `http://localhost:${port}`;
+
+    const password = setting(`PDS_${side}_PASSWORD`);
+    const url = new URL(pds);
+    const local = url.protocol === "http:";
+    const localHandle = side === "A" ? "alice.test" : "bob.test";
+
+    const issuer = local ? `http://localhost:${port + 4}` : url.origin;
+
+    if (!password)
+      throw new Error(`Set PDS_${side}_PASSWORD for the running stack.`);
+
+    return {
+      source: {
+        origin: url.origin,
+        did: local
+          ? `did:web:localhost%3A${url.port}`
+          : `did:web:${url.hostname}`,
+      },
+      issuer,
+      handle: local ? localHandle : url.hostname,
+      password,
+    };
+  };
+
+  return {
+    client,
+    preview: false,
+    a: account("A", base + 1),
+    b: account("B", base + 2),
+    stop: async () => {},
+  };
+}
+
+export async function startStack(
+  mode: "direct" | "forwarded" | "https" | "alchemy",
+) {
+  if (mode === "alchemy") return connectToStack();
+
   const directory = await mkdtemp(join(tmpdir(), "effect-atproto-browser-"));
   const processes: Array<Bun.Subprocess> = [];
   const preview = mode !== "direct";

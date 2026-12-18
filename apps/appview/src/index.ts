@@ -1,8 +1,10 @@
 import { BunHttpServer, BunRuntime } from "@effect/platform-bun";
 import { SqliteClient } from "@effect/sql-sqlite-bun";
+import { layerD1 } from "@repo/storage/Database";
 import { XrpcClient } from "effect-atproto";
 import { Config, Data, Effect, Layer, Option } from "effect";
 import { FetchHttpClient, HttpRouter, HttpServerResponse } from "effect/http";
+import type { SqlClient, SqlError } from "effect/sql";
 import { Socket } from "effect/socket";
 import { AppViewRoutes, ingestion } from "./AppView.js";
 import { AppViewStore } from "./Store.js";
@@ -14,6 +16,8 @@ const AppViewConfig = Config.all({
     Config.withDefault("http://127.0.0.1:9003"),
   ),
   database: Config.option(Config.NonEmptyString("APPVIEW_DB")),
+  databaseUrl: Config.option(Config.NonEmptyString("ATPROTO_D1_URL")),
+  clientPort: Config.option(Config.Port("CLIENT_PORT")),
   clientOrigin: Config.String("CLIENT_ORIGIN").pipe(
     Config.withDefault("http://127.0.0.1:3000"),
   ),
@@ -30,8 +34,15 @@ const invalidOrigin = () =>
   });
 
 const main = Effect.gen(function* () {
-  const { hostname, port, relayOrigin, database, clientOrigin } =
-    yield* AppViewConfig;
+  const {
+    hostname,
+    port,
+    relayOrigin,
+    database,
+    databaseUrl,
+    clientOrigin,
+    clientPort,
+  } = yield* AppViewConfig;
 
   const Health = HttpRouter.add(
     "GET",
@@ -41,8 +52,17 @@ const main = Effect.gen(function* () {
 
   const server = BunHttpServer.layer({ hostname, port });
 
-  if (Option.isNone(database))
-    return HttpRouter.serve(Health).pipe(Layer.provide(server));
+  const localStorage = Option.map(database, (filename) =>
+    SqliteClient.layer({ filename }),
+  );
+
+  const storage:
+    | Layer.Layer<SqlClient.SqlClient, SqlError.SqlError>
+    | undefined = Option.isSome(databaseUrl)
+    ? layerD1(databaseUrl.value)
+    : Option.getOrUndefined(localStorage);
+
+  if (!storage) return HttpRouter.serve(Health).pipe(Layer.provide(server));
 
   const url = yield* Effect.try({
     try: () => new URL(relayOrigin),
@@ -55,9 +75,7 @@ const main = Effect.gen(function* () {
   )
     return yield* invalidOrigin();
 
-  const store = AppViewStore.layer(url.origin).pipe(
-    Layer.provide(SqliteClient.layer({ filename: database.value })),
-  );
+  const store = AppViewStore.layer(url.origin).pipe(Layer.provide(storage));
 
   const worker = ingestion(url.origin).pipe(
     Layer.provide(XrpcClient.layer.pipe(Layer.provide(FetchHttpClient.layer))),
@@ -65,7 +83,12 @@ const main = Effect.gen(function* () {
   );
 
   const Cors = HttpRouter.cors({
-    allowedOrigins: [clientOrigin],
+    allowedOrigins: [
+      Option.match(clientPort, {
+        onNone: () => clientOrigin,
+        onSome: (value) => `http://127.0.0.1:${value}`,
+      }),
+    ],
     allowedMethods: ["GET"],
   });
 

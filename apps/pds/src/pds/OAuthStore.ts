@@ -24,20 +24,26 @@ const unavailable = (): never => {
   );
 };
 
-/**
- * Hold one pre-provisioned account's issuer state for the life of the PDS.
- */
-export function localOAuthStore(account: Account, passwordHash: string) {
-  const clients = new Map<ClientId, AuthorizedClientData>();
-  const devices = new Map<DeviceId, DeviceData>();
-  const signedIn = new Map<DeviceId, { createdAt: Date; updatedAt: Date }>();
-  const requests = new Map<RequestId, RequestData>();
-
-  const tokens = new Map<
+/** @internal */
+export const emptyOAuthState = () => ({
+  clients: new Map<ClientId, AuthorizedClientData>(),
+  devices: new Map<DeviceId, DeviceData>(),
+  signedIn: new Map<DeviceId, { createdAt: Date; updatedAt: Date }>(),
+  requests: new Map<RequestId, RequestData>(),
+  tokens: new Map<
     TokenId,
     TokenInfo & { pastRefreshTokens: ReadonlySet<RefreshToken> }
-  >();
+  >(),
+});
 
+/**
+ * Hold the issuer state for one pre-provisioned account.
+ */
+export function localOAuthStore(
+  account: Account,
+  passwordHash: string,
+  { clients, devices, signedIn, requests, tokens } = emptyOAuthState(),
+) {
   const getDeviceAccount = (deviceId: DeviceId) => {
     const deviceData = devices.get(deviceId);
     const signedInAt = signedIn.get(deviceId);
@@ -65,16 +71,16 @@ export function localOAuthStore(account: Account, passwordHash: string) {
         return account;
       });
     },
-    setAuthorizedClient(did, client, data) {
+    setAuthorizedClient(this: void, did, client, data) {
       if (did !== account.did) return unavailable();
       clients.set(client, data);
     },
-    getAccount(identifier) {
+    getAccount(this: void, identifier) {
       return identifier === account.did || identifier === account.handle
         ? { account, authorizedClients: new Map(clients) }
         : null;
     },
-    upsertDeviceAccount(deviceId, did) {
+    upsertDeviceAccount(this: void, deviceId, did) {
       if (did !== account.did || !devices.has(deviceId)) return unavailable();
       const now = DateTime.toDate(DateTime.nowUnsafe());
 
@@ -83,13 +89,13 @@ export function localOAuthStore(account: Account, passwordHash: string) {
         updatedAt: now,
       });
     },
-    getDeviceAccount(deviceId, did) {
+    getDeviceAccount(this: void, deviceId, did) {
       return did === account.did ? getDeviceAccount(deviceId) : null;
     },
-    removeDeviceAccount(deviceId, did) {
+    removeDeviceAccount(this: void, deviceId, did) {
       if (did === account.did) signedIn.delete(deviceId);
     },
-    listDeviceAccounts(filter) {
+    listDeviceAccounts(this: void, filter) {
       if ("deviceId" in filter) {
         const entry = getDeviceAccount(filter.deviceId);
 
@@ -118,18 +124,18 @@ export function localOAuthStore(account: Account, passwordHash: string) {
     deleteAccountRequest: unavailable,
     deleteAccountConfirm: unavailable,
 
-    createDevice(id, data) {
+    createDevice(this: void, id, data) {
       devices.set(id, data);
     },
-    readDevice(id) {
+    readDevice(this: void, id) {
       return devices.get(id) ?? null;
     },
-    updateDevice(id, update) {
+    updateDevice(this: void, id, update) {
       const device = devices.get(id);
 
       if (device) devices.set(id, { ...device, ...update });
     },
-    deleteDevice(id) {
+    deleteDevice(this: void, id) {
       devices.delete(id);
       signedIn.delete(id);
     },
@@ -138,7 +144,7 @@ export function localOAuthStore(account: Account, passwordHash: string) {
     storeLexicon: unavailable,
     deleteLexicon: unavailable,
 
-    createRequest(id, data) {
+    createRequest(this: void, id, data) {
       const now = DateTime.toEpochMillis(DateTime.nowUnsafe());
 
       for (const [key, request] of requests) {
@@ -147,10 +153,10 @@ export function localOAuthStore(account: Account, passwordHash: string) {
 
       requests.set(id, data);
     },
-    readRequest(id) {
+    readRequest(this: void, id) {
       return requests.get(id) ?? null;
     },
-    updateRequest(id, update) {
+    updateRequest(this: void, id, update) {
       const request = requests.get(id);
 
       if (!request)
@@ -159,10 +165,10 @@ export function localOAuthStore(account: Account, passwordHash: string) {
         );
       requests.set(id, { ...request, ...update });
     },
-    deleteRequest(id) {
+    deleteRequest(this: void, id) {
       requests.delete(id);
     },
-    consumeRequestCode(code) {
+    consumeRequestCode(this: void, code) {
       for (const [requestId, data] of requests) {
         if (data.code !== code) continue;
         requests.delete(requestId);
@@ -173,7 +179,7 @@ export function localOAuthStore(account: Account, passwordHash: string) {
       return null;
     },
 
-    createToken(id, data, refreshToken) {
+    createToken(this: void, id, data, refreshToken) {
       tokens.set(id, {
         id,
         data,
@@ -182,13 +188,13 @@ export function localOAuthStore(account: Account, passwordHash: string) {
         pastRefreshTokens: new Set(),
       });
     },
-    readToken(id) {
+    readToken(this: void, id) {
       return tokens.get(id) ?? null;
     },
-    deleteToken(id) {
+    deleteToken(this: void, id) {
       tokens.delete(id);
     },
-    rotateToken(id, nextId, refreshToken, update) {
+    rotateToken(this: void, id, nextId, refreshToken, update) {
       const previous = tokens.get(id);
 
       if (!previous)
@@ -208,7 +214,7 @@ export function localOAuthStore(account: Account, passwordHash: string) {
         pastRefreshTokens,
       });
     },
-    findTokenByRefreshToken(refreshToken) {
+    findTokenByRefreshToken(this: void, refreshToken) {
       for (const token of tokens.values()) {
         if (
           token.currentRefreshToken === refreshToken ||
@@ -219,14 +225,14 @@ export function localOAuthStore(account: Account, passwordHash: string) {
 
       return null;
     },
-    findTokenByCode(code) {
+    findTokenByCode(this: void, code) {
       for (const token of tokens.values()) {
         if (token.data.code === code) return token;
       }
 
       return null;
     },
-    listAccountTokens(did) {
+    listAccountTokens(this: void, did) {
       return did === account.did ? Arr.fromIterable(tokens.values()) : [];
     },
   } satisfies Omit<OAuthStore, "findClient" | "unique">;

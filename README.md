@@ -23,6 +23,8 @@ Open the [frontend](http://127.0.0.1:3000). The development command starts two i
 
 Health responses report liveness and configured upstream origins. The [PDS app](apps/pds/README.md#enable-protected-writes-and-public-repo-events) can also sign protected text-post writes and stream committed repository events for configured test accounts.
 
+Use [the Alchemy stack](.docs/agents/alchemy.md) to provision both demo accounts, the Relay, AppView, and the frontend together. The same stack definition includes a Cloudflare staging deployment.
+
 ## Data flow
 
 ```mermaid
