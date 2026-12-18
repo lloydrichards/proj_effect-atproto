@@ -92,17 +92,27 @@ await Effect.runPromise(program.pipe(Effect.provide(layer)));
 
 Pass a record schema to `Repo.listRecords` to read a collection or to `Repo.createRecord` to write through an authenticated client. `Identity.Resolver` supports `did:plc` and hostname-level `did:web`. Use `resolveHandle` or `resolveDid` when you also need to verify the handle binding.
 
+Use `Repo.streamRecords(recordSchema, { origin, params })` to follow the collection's pages as an Effect Stream. Supply the same repo, collection, and optional page size and direction you would pass to `Repo.listRecords`. For example, `Stream.take(10)` stops requesting pages once it has ten records. The stream reports a repeated cursor as `Repo.RepeatedCursor`. [XRPC cursors and pagination](https://atproto.com/specs/xrpc#cursors-and-pagination)
+
+Use `Repo.putRecord(recordSchema)` to write at a fixed record key and `Repo.deleteRecord` to remove the record. Pass the version's CID as `swapRecord` to reject a stale edit or delete. For `putRecord`, a null `swapRecord` requires the key to be unused. [Put record Lexicon](https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/repo/putRecord.json) · [Delete record Lexicon](https://github.com/bluesky-social/atproto/blob/main/lexicons/com/atproto/repo/deleteRecord.json)
+
 ## Work with signed repository snapshots
 
-Provide `SignedRepo.Repository.layer` to open a committed CAR by account DID. A PDS can call `snapshot.stageCreate` with its signing key and a record. Persist the resulting full CAR and public diff together. A Relay can call `repository.verify` with the trusted signing DID, its last committed snapshot, and the incoming diff. Commit the returned CAR with the Relay checkpoint after verification succeeds.
+Install the optional backend in the application that provides `SignedRepo.Repository.layer`.
 
-The shared service covers create-only updates for the demo. It checks CAR block hashes and continuity with the last verified head. The reference backend handles commit signing, signature verification, and MST changes. Both views use buffered CARs. The caller supplies durable storage and controls when a staged update becomes visible. [Repository specification](https://atproto.com/specs/repository) · [Independent CAR verification probe](https://github.com/lloydrichards/proj_effect-atproto/blob/main/experiments/signed-repo/README.md)
+```sh
+npm install @atproto/repo@0.12.2
+```
+
+Provide `SignedRepo.Repository.layer` to open a committed CAR by account DID. A PDS can call `snapshot.stageCreate`, `snapshot.stageUpdate`, or `snapshot.stageDelete` with its signing key and the repository path. Persist the resulting full CAR and public diff together. A Relay can call `repository.verify` with the trusted signing DID, its last committed snapshot, and the incoming diff. Commit the returned CAR with the Relay checkpoint after verification succeeds.
+
+The service checks CAR block hashes and continuity with the last verified head. The reference backend handles commit signing, signature verification, and MST changes. Both views use buffered CARs. The caller supplies durable storage and controls when a staged update becomes visible. [Repository specification](https://atproto.com/specs/repository) · [Independent CAR verification probe](https://github.com/lloydrichards/proj_effect-atproto/blob/main/experiments/signed-repo/README.md)
 
 ## Subscribe to repository events and fetch a snapshot
 
-Pass `Sync.subscribeRepos` to `XrpcClient.subscribe` with the PDS or Relay origin. The decoded messages have `_tag` values `#commit`, `#sync`, `#identity`, `#account`, and `#info`. Supply a saved `cursor` to replay events, or omit it to follow new events. The demo specializes the generated contract for create-only commits and informational messages. [AT Protocol event stream](https://atproto.com/specs/event-stream)
+Pass `Sync.subscribeRepos` to `XrpcClient.subscribe` with the PDS or Relay origin. The decoded messages have `_tag` values `#commit`, `#sync`, `#identity`, `#account`, and `#info`. Supply a saved `cursor` to replay events, or omit it to follow new events. The demo specializes the generated contract for repository commits and informational messages. [AT Protocol event stream](https://atproto.com/specs/event-stream)
 
-Query `Sync.getRepo` with the account DID and omit `since` to fetch a full repository CAR. To recover a create-only history, call `SignedRepo.Repository.recover` with the previous snapshot and the fetched snapshot. Match the recovered commit CID and revision against the upstream stream before saving its cursor. Use `Identity.signingKeys` to find account-controlled signing key candidates in the DID document. [AT Protocol sync](https://atproto.com/specs/sync) · [AT Protocol DID documents](https://atproto.com/specs/did#did-documents)
+Query `Sync.getRepo` with the account DID and omit `since` to fetch a full repository CAR. To recover a missed range of commits, call `SignedRepo.Repository.recover` with the previous snapshot and the fetched snapshot. The resulting diff describes the net creates, updates, and deletes between those heads. Match the recovered commit CID and revision against the upstream stream before saving its cursor. Use `Identity.signingKeys` to find account-controlled signing key candidates in the DID document. [AT Protocol sync](https://atproto.com/specs/sync) · [AT Protocol DID documents](https://atproto.com/specs/did#did-documents)
 
 The [reference PDS experiment](https://github.com/lloydrichards/proj_effect-atproto/blob/main/experiments/oauth-reference/README.md) exercises both generated endpoints against the published Bluesky PDS.
 
@@ -194,7 +204,7 @@ The verifier uses the deployment's public origin and audience to authenticate th
 
 ## Generate XRPC descriptors
 
-The [checked-in Lexicons](https://github.com/lloydrichards/proj_effect-atproto/tree/main/packages/atproto/lexicons) are structural snapshots of the upstream `createRecord`, `getRecord`, `listRecords`, shared `defs`, `getRepo`, and `subscribeRepos` documents. They omit descriptive prose. The generator emits Effect Schema values and XRPC descriptors into `src/RepoLexicons.ts`. `Repo` adapts those descriptors to caller-supplied codecs. `Sync` exports the snapshot query and subscription. [Upstream repository Lexicons](https://github.com/bluesky-social/atproto/tree/main/lexicons/com/atproto/repo) · [Upstream sync Lexicons](https://github.com/bluesky-social/atproto/tree/main/lexicons/com/atproto/sync)
+The [checked-in Lexicons](https://github.com/lloydrichards/proj_effect-atproto/tree/main/packages/atproto/lexicons) are structural snapshots of the upstream `createRecord`, `putRecord`, `deleteRecord`, `getRecord`, `listRecords`, shared `defs`, `getRepo`, and `subscribeRepos` documents. They omit descriptive prose. The generator emits Effect Schema values and XRPC descriptors into `src/RepoLexicons.ts`. `Repo` adapts those descriptors to caller-supplied codecs. `Sync` exports the snapshot query and subscription. [Upstream repository Lexicons](https://github.com/bluesky-social/atproto/tree/main/lexicons/com/atproto/repo) · [Upstream sync Lexicons](https://github.com/bluesky-social/atproto/tree/main/lexicons/com/atproto/sync)
 
 After editing the local Lexicons, run these commands from the workspace root.
 

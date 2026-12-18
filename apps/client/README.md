@@ -8,7 +8,7 @@ Use the Effect UI composer to publish as either local test account. The browser 
 2. [Start the Relay with both PDS bindings](../relay/README.md#enable-the-public-repo-stream), then [start the AppView with a database](../appview/README.md#run).
 3. Run `bun run --cwd apps/client dev` from the workspace root and open [the frontend](http://127.0.0.1:3000). Choose **alice.test**, select **Sign in**, and enter Alice's password on her issuer's page. Approve access, then publish a post. Repeat for **bob.test**.
 
-The composer confirms when the PDS accepts a write. The timeline refreshes automatically and shows a post after the Relay verifies it and the AppView indexes it.
+The composer confirms when the PDS accepts a write. The timeline refreshes automatically and shows a post after the Relay verifies it and the AppView indexes it. Select **Load older posts** to extend the view with the next page. Use **Edit post** or **Delete post** on a post by the signed-in account. Editing preserves its creation time. If the PDS reports that the post changed since you opened it, cancel and reopen it from the refreshed timeline. Sign in again to grant write access if your saved session only permits publishing.
 
 The browser uses the configured local handle lookup endpoints to discover DIDs and follows the DID document to the account's PDS and its OAuth metadata. The defaults use PDS ports 9001 and 9002, handles `alice.test` and `bob.test`, and AppView port 9004. To override these public settings, copy [.env.example](.env.example) to `.env` and restart Vite. Use the frontend's IP-based address, `http://127.0.0.1:3000`. If you change that port, also set `CLIENT_ORIGIN` on both PDSes and the AppView.
 

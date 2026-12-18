@@ -1,4 +1,4 @@
-import { CreatePostScope } from "@repo/domain/Post";
+import { PostWriteScope } from "@repo/domain/Post";
 import { Config, Effect, Option, Schema } from "effect";
 
 await Effect.runPromise(
@@ -22,7 +22,7 @@ await Effect.runPromise(
       response_types: ["code"],
       token_endpoint_auth_method: "none",
       dpop_bound_access_tokens: true,
-      scope: `atproto ${CreatePostScope}`,
+      scope: `atproto ${PostWriteScope}`,
     });
 
     yield* Effect.promise(() =>

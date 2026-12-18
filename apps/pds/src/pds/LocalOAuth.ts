@@ -16,7 +16,7 @@ import {
   type Identity,
 } from "effect-atproto";
 import { resolveHandle } from "@repo/domain/Identity";
-import { CreatePostScope } from "@repo/domain/Post";
+import { CreatePostScope, PostWriteScope } from "@repo/domain/Post";
 import {
   Array as Arr,
   Data,
@@ -141,7 +141,8 @@ export const localOAuth = Effect.fn("Pds.localOAuth")(function* (
       if (
         metadata.redirect_uris.length !== 1 ||
         metadata.redirect_uris[0] !== config.clientOrigin + "/" ||
-        metadata.scope !== "atproto " + CreatePostScope
+        (metadata.scope !== "atproto " + PostWriteScope &&
+          metadata.scope !== "atproto " + CreatePostScope)
       )
         throw new OAuthError(
           "invalid_client",
@@ -287,7 +288,7 @@ export const localOAuth = Effect.fn("Pds.localOAuth")(function* (
       HttpServerResponse.jsonUnsafe({
         resource: origin,
         authorization_servers: [issuer],
-        scopes_supported: ["atproto", CreatePostScope],
+        scopes_supported: ["atproto", CreatePostScope, PostWriteScope],
         bearer_methods_supported: ["header"],
       }),
     ),

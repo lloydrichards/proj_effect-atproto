@@ -15,6 +15,11 @@ export const PostCollection = "app.bsky.feed.post";
  */
 export const CreatePostScope = "repo:app.bsky.feed.post?action=create";
 
+/**
+ * The OAuth permission to create, update, or delete text posts.
+ */
+export const PostWriteScope = "repo:app.bsky.feed.post";
+
 const encoder = new TextEncoder();
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -104,3 +109,36 @@ export const createRecord = Xrpc.procedure(CoreCreateRecord.nsid, {
     "InternalServerError",
   ],
 });
+
+const writeErrors = [
+  "Forbidden",
+  "InvalidRequest",
+  "RepoBusy",
+  "InternalServerError",
+] as const;
+
+const CorePutRecord = Repo.putRecord(Schema.Unknown);
+
+/**
+ * Write a text post at a fixed key. Use a record CID as `swapRecord` to
+ * edit the version that was read. The server requires {@link PostWriteScope}.
+ */
+export const putRecord = Xrpc.procedure(CorePutRecord.nsid, {
+  input: XrpcBody.json(
+    CorePutRecord.input.schema.mapFields((fields) => ({
+      ...fields,
+      record: Schema.Unknown,
+    })),
+  ),
+  output: XrpcBody.json(PostCreated),
+  errors: [...CorePutRecord.errors, ...writeErrors],
+});
+
+/**
+ * Remove a post from the signer's repository, optionally pinning the CID.
+ * The server requires {@link PostWriteScope}.
+ */
+export const deleteRecord = {
+  ...Repo.deleteRecord,
+  errors: [...Repo.deleteRecord.errors, ...writeErrors],
+} as const;

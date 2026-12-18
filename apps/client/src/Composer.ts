@@ -1,13 +1,13 @@
-import { Array as Arr, Effect, Layer, Schema, String as Text } from "effect";
+import { Array as Arr, Effect, Schema, String as Text } from "effect";
 import { Command, Component, UiSchema } from "effect/ui";
 import { Html } from "effect/ui/html";
-import { BrowserLogin } from "./BrowserLogin";
+import { BrowserLogin, SessionAccount } from "./BrowserLogin";
 import { accounts } from "./services";
 
 const Message = UiSchema.TaggedEnum({
   SwitchedAccount: { handle: Schema.String },
   ClickedSignIn: {},
-  SelectedSession: { handle: Schema.NullOr(Schema.String) },
+  SelectedSession: { account: Schema.NullOr(SessionAccount) },
   EditedPost: { text: Schema.String },
   SubmittedPost: {},
   AcceptedPost: { uri: Schema.String },
@@ -33,20 +33,20 @@ class Compose extends Command.Service<Compose>()("client/Compose", {
           Action.match(action, {
             Restore: () =>
               login.restore.pipe(
-                Effect.map((handle) => Message.SelectedSession({ handle })),
+                Effect.map((account) => Message.SelectedSession({ account })),
               ),
             Select: ({ handle }) =>
               login
                 .select(handle)
                 .pipe(
                   Effect.map((selected) =>
-                    Message.SelectedSession({ handle: selected }),
+                    Message.SelectedSession({ account: selected }),
                   ),
                 ),
             SignIn: ({ handle }) =>
               login
                 .begin(handle)
-                .pipe(Effect.as(Message.SelectedSession({ handle: null }))),
+                .pipe(Effect.as(Message.SelectedSession({ account: null }))),
             Publish: ({ handle, text }) =>
               login
                 .publish(handle, text)
@@ -59,6 +59,10 @@ class Compose extends Command.Service<Compose>()("client/Compose", {
     ),
   );
 }
+
+const Events = UiSchema.TaggedEnum({
+  ChangedAccount: { did: Schema.NullOr(Schema.String) },
+});
 
 const Notice = UiSchema.TaggedEnum({
   Accepted: { uri: Schema.String },
@@ -75,6 +79,7 @@ const ComposerComponent = Html.component({
     notice: Schema.NullOr(Notice),
   }),
   message: Message,
+  events: Events,
 }).make({
   init: ($) =>
     $.set({
@@ -93,19 +98,21 @@ const ComposerComponent = Html.component({
             notice: null,
             signedIn: false,
             pending: true,
-          }).run(Compose.make({ action: Action.Select({ handle }) })),
+          })
+            .emit(Events.ChangedAccount({ did: null }))
+            .run(Compose.make({ action: Action.Select({ handle }) })),
     ClickedSignIn: ($) =>
       $.model.pending
         ? $.model
         : $.evolve({ pending: true, notice: null }).run(
             Compose.make({ action: Action.SignIn({ handle: $.model.handle }) }),
           ),
-    SelectedSession: ($, { handle }) =>
+    SelectedSession: ($, { account }) =>
       $.evolve({
-        handle: handle ?? $.model.handle,
-        signedIn: handle !== null,
+        handle: account?.handle ?? $.model.handle,
+        signedIn: account !== null,
         pending: false,
-      }),
+      }).emit(Events.ChangedAccount({ did: account?.did ?? null })),
     EditedPost: ($, { text }) => $.evolve({ draft: text }),
     SubmittedPost: ($) => {
       if ($.model.pending || !$.model.signedIn) return $.model;
@@ -192,7 +199,7 @@ const ComposerComponent = Html.component({
 });
 
 export const Composer = ComposerComponent.pipe(
-  Component.provide(Compose.layer.pipe(Layer.provide(BrowserLogin.layer)), {
+  Component.provide(Compose.layer, {
     server: false,
   }),
 );

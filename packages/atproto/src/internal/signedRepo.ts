@@ -1,12 +1,5 @@
-import {
-  BlockMap,
-  MemoryBlockstore,
-  Repo,
-  verifyDiff,
-  verifyRepo,
-  WriteOpAction,
-} from "@atproto/repo";
-import { isCborCid, type CborCid, type LexMap } from "@atproto/lex-data";
+import type * as Reference from "@atproto/repo";
+import { isCborCid, type CborCid } from "@atproto/lex-data";
 import { Array as Arr, Effect, Schema, String as Text } from "effect";
 import * as Car from "../Car.js";
 import type * as LexCbor from "../LexCbor.js";
@@ -14,14 +7,31 @@ import { Nsid, RecordKey } from "../Syntax.js";
 import { Tid } from "../Tid.js";
 
 import type {
-  CreateDiff,
   Head,
+  RecordOperation,
   RecoveredSnapshot,
+  RepoDiff,
   SigningKey,
   Snapshot,
-  StagedCreate,
 } from "../SignedRepo.js";
-import { RecordAlreadyExists, RepositoryError } from "../SignedRepoErrors.js";
+import {
+  RecordAlreadyExists,
+  RecordNotFound,
+  RepositoryError,
+} from "../SignedRepoErrors.js";
+
+// Resolve the optional peer at runtime so clients can bundle the SDK without it.
+const referencePackage = "@atproto/repo";
+
+// SAFETY: The runtime module name matches the exact peer used for these types.
+const {
+  BlockMap,
+  MemoryBlockstore,
+  Repo,
+  verifyDiff,
+  verifyRepo,
+  WriteOpAction,
+} = (await import(/* @vite-ignore */ referencePackage)) as typeof Reference;
 
 const maxDiffBytes = 2_000_000;
 const isNsid = Schema.is(Nsid);
@@ -97,7 +107,7 @@ const exportCar = (
   );
 
 const readRecord = Effect.fnUntraced(function* (
-  storage: MemoryBlockstore,
+  storage: Reference.MemoryBlockstore,
   path: string,
   cid: LexCbor.CidLink,
 ) {
@@ -114,7 +124,10 @@ const readRecord = Effect.fnUntraced(function* (
   return { path, cid, bytes };
 });
 
-type Opened = { readonly repo: Repo; readonly storage: MemoryBlockstore };
+type Opened = {
+  readonly repo: Reference.Repo;
+  readonly storage: Reference.MemoryBlockstore;
+};
 
 const load = Effect.fnUntraced(function* (
   did: string,
@@ -242,24 +255,91 @@ function repositoryView(did: string, current: Opened | null): Snapshot {
     head,
     getRecord,
     listRecords,
-    stageCreate: (key, collection, rkey, record) =>
-      stageCreate(did, current, head, key, { collection, rkey, record }),
+    stageCreate: Effect.fn("SignedRepo.stageCreate")(
+      function* (key, collection, rkey, record) {
+        const target = yield* locate(current, collection, rkey);
+
+        if (target.cid !== null)
+          return yield* new RecordAlreadyExists({ path: target.path });
+
+        const { snapshot, diff, repo } = yield* stage(did, current, head, key, {
+          action: WriteOpAction.Create,
+          collection: target.collection,
+          rkey,
+          record,
+        });
+
+        const cid = yield* writtenCid(repo, target.path);
+
+        return {
+          snapshot,
+          diff: {
+            ...diff,
+            ops: [{ action: "create" as const, path: target.path, cid }],
+          },
+          recordCid: cid,
+        };
+      },
+    ),
+    stageUpdate: Effect.fn("SignedRepo.stageUpdate")(
+      function* (key, collection, rkey, record) {
+        const target = yield* locate(current, collection, rkey);
+
+        if (target.cid === null)
+          return yield* new RecordNotFound({ path: target.path });
+
+        const { snapshot, diff, repo } = yield* stage(did, current, head, key, {
+          action: WriteOpAction.Update,
+          collection: target.collection,
+          rkey,
+          record,
+        });
+
+        const cid = yield* writtenCid(repo, target.path);
+
+        const ops: ReadonlyArray<RecordOperation> = cid.equals(target.cid)
+          ? []
+          : [{ action: "update", path: target.path, cid, prev: target.cid }];
+
+        return { snapshot, diff: { ...diff, ops }, recordCid: cid };
+      },
+    ),
+    stageDelete: Effect.fn("SignedRepo.stageDelete")(
+      function* (key, collection, rkey) {
+        const target = yield* locate(current, collection, rkey);
+
+        if (target.cid === null) return null;
+
+        const { snapshot, diff } = yield* stage(did, current, head, key, {
+          action: WriteOpAction.Delete,
+          collection: target.collection,
+          rkey,
+        });
+
+        return {
+          snapshot,
+          diff: {
+            ...diff,
+            ops: [
+              {
+                action: "delete" as const,
+                path: target.path,
+                cid: null,
+                prev: target.cid,
+              },
+            ],
+          },
+        };
+      },
+    ),
   };
 }
 
-const stageCreate = Effect.fn("SignedRepo.stageCreate")(function* (
-  did: string,
+const locate = Effect.fnUntraced(function* (
   current: Opened | null,
-  head: Head | null,
-  key: SigningKey,
-  write: {
-    readonly collection: string;
-    readonly rkey: string;
-    readonly record: LexMap;
-  },
-): Effect.fn.Return<StagedCreate, RepositoryError | RecordAlreadyExists> {
-  const { collection, rkey } = write;
-
+  collection: string,
+  rkey: string,
+) {
   if (!isCollection(collection) || !isRecordKey(rkey))
     return yield* new RepositoryError({
       operation: "stage",
@@ -267,41 +347,68 @@ const stageCreate = Effect.fn("SignedRepo.stageCreate")(function* (
     });
 
   const path = `${collection}/${rkey}`;
-  const previous = current?.repo;
 
-  if (previous !== undefined) {
-    const existing = yield* attempt(
-      "stage",
-      "Could not check the record key.",
-      () => previous.data.get(path),
-    );
+  const cid =
+    current === null
+      ? null
+      : yield* attempt("stage", "Could not check the record key.", () =>
+          current.repo.data.get(path),
+        );
 
-    if (existing !== null) return yield* new RecordAlreadyExists({ path });
-  }
+  return { path, cid, collection };
+});
 
-  const storage = new MemoryBlockstore(current?.storage.blocks);
-
-  const operation = {
-    ...write,
-    collection,
-    action: WriteOpAction.Create,
-  } as const;
-
+const stage = Effect.fnUntraced(function* (
+  did: string,
+  current: Opened | null,
+  head: Head | null,
+  key: SigningKey,
+  operation: Reference.RecordWriteOp,
+) {
   const update = yield* attempt(
     "stage",
     "Could not sign the repository commit.",
-    () =>
-      previous === undefined
-        ? Repo.formatInitCommit(storage, did, key, [operation])
-        : previous.formatCommit(operation, key),
+    () => {
+      if (current !== null) return current.repo.formatCommit(operation, key);
+
+      if (operation.action !== WriteOpAction.Create)
+        return Promise.reject(new Error("The repository has no head."));
+
+      return Repo.formatInitCommit(new MemoryBlockstore(), did, key, [
+        operation,
+      ]);
+    },
   );
 
-  const repo = yield* attempt(
-    "stage",
-    "Could not stage the repository commit.",
-    () => Repo.createFromCommit(storage, update),
-  );
+  const blocks = yield* exportCar("stage", update.cid, update.relevantBlocks);
 
+  if (blocks.byteLength > maxDiffBytes)
+    return yield* new RepositoryError({
+      operation: "stage",
+      message: "The repository diff exceeds the commit event size limit.",
+    });
+
+  const { repo, snapshot } = yield* applyCommit("stage", current, update);
+
+  const diff: Omit<RepoDiff, "ops"> = {
+    repo: did,
+    commit: repo.cid,
+    rev: repo.commit.rev,
+    since: head?.rev ?? null,
+    blocks,
+  };
+
+  return {
+    snapshot,
+    repo,
+    diff: head === null ? diff : { ...diff, prevData: head.data },
+  };
+});
+
+const writtenCid = Effect.fnUntraced(function* (
+  repo: Reference.Repo,
+  path: string,
+) {
   const cid = yield* attempt(
     "stage",
     "Could not look up the staged record.",
@@ -311,41 +418,68 @@ const stageCreate = Effect.fn("SignedRepo.stageCreate")(function* (
   if (cid === null)
     return yield* new RepositoryError({
       operation: "stage",
-      message: "The new record has no CID.",
+      message: "The written record has no CID.",
     });
 
-  const blocks = yield* exportCar("stage", repo.cid, update.relevantBlocks);
-
-  if (blocks.byteLength > maxDiffBytes)
-    return yield* new RepositoryError({
-      operation: "stage",
-      message: "The repository diff exceeds the commit event size limit.",
-    });
-
-  const snapshot = yield* exportCar("stage", repo.cid, storage.blocks);
-
-  const diff: CreateDiff = {
-    repo: did,
-    commit: repo.cid,
-    rev: repo.commit.rev,
-    since: head?.rev ?? null,
-    ops: [{ action: "create", path, cid }],
-    blocks,
-  };
-
-  return {
-    snapshot,
-    recordCid: cid,
-    diff: head === null ? diff : { ...diff, prevData: head.data },
-  };
+  return cid;
 });
+
+const applyCommit = Effect.fnUntraced(function* (
+  operation: "stage" | "verify",
+  current: Opened | null,
+  update: Reference.CommitData,
+) {
+  const storage = new MemoryBlockstore(current?.storage.blocks);
+
+  // Keep the old blocks until traversal. Two paths can share a record CID
+  // even when the MST diff reports that CID removed from one path.
+  storage.blocks.addBlocks(update.newBlocks);
+  const commit = storage.blocks.get(update.cid);
+
+  if (commit === undefined)
+    return yield* new RepositoryError({
+      operation,
+      message: "The repository commit block is missing.",
+    });
+
+  const repo = yield* attempt(
+    operation,
+    "Could not load the committed repository.",
+    () => Repo.load(storage, update.cid),
+  );
+
+  const blocks = yield* attempt(
+    operation,
+    "Could not read the committed repository tree.",
+    () => BlockMap.from(repo.data.carBlockStream()),
+  );
+
+  blocks.set(update.cid, commit);
+
+  return { repo, snapshot: yield* exportCar(operation, update.cid, blocks) };
+});
+
+const describeWrite = (
+  write: Reference.RecordWriteDescript,
+): RecordOperation => {
+  const path = `${write.collection}/${write.rkey}`;
+
+  switch (write.action) {
+    case WriteOpAction.Create:
+      return { action: "create", path, cid: write.cid };
+    case WriteOpAction.Update:
+      return { action: "update", path, cid: write.cid, prev: write.prev };
+    case WriteOpAction.Delete:
+      return { action: "delete", path, cid: null, prev: write.cid };
+  }
+};
 
 /** @internal */
 export const verify = Effect.fn("SignedRepo.verify")(function* (
   did: string,
   signingKey: string,
   snapshot: Uint8Array | null,
-  event: CreateDiff,
+  event: RepoDiff,
 ) {
   if (event.repo !== did)
     return yield* new RepositoryError({
@@ -399,12 +533,17 @@ export const verify = Effect.fn("SignedRepo.verify")(function* (
     advertised.size === event.ops.length &&
     advertised.size === diff.writes.length &&
     Arr.every(diff.writes, (write) => {
-      const operation = advertised.get(`${write.collection}/${write.rkey}`);
+      const verified = describeWrite(write);
+      const operation = advertised.get(verified.path);
 
       return (
-        write.action === WriteOpAction.Create &&
-        operation?.action === "create" &&
-        write.cid.equals(operation.cid)
+        operation?.action === verified.action &&
+        String(operation.cid) === String(verified.cid) &&
+        (verified.cid === null || blocks.has(verified.cid)) &&
+        (operation.action === "create" ||
+          operation.prev === undefined ||
+          (verified.action !== "create" &&
+            String(operation.prev) === String(verified.prev)))
       );
     });
 
@@ -414,15 +553,9 @@ export const verify = Effect.fn("SignedRepo.verify")(function* (
       message: "The event operations do not match the verified repo diff.",
     });
 
-  const storage = new MemoryBlockstore(current?.storage.blocks);
+  const next = yield* applyCommit("verify", current, diff.commit);
 
-  const next = yield* attempt(
-    "verify",
-    "Could not apply the verified repo diff.",
-    () => Repo.createFromCommit(storage, diff.commit),
-  );
-
-  return yield* exportCar("verify", next.cid, storage.blocks);
+  return next.snapshot;
 });
 
 /** @internal */
@@ -467,20 +600,19 @@ export const recover = Effect.fn("SignedRepo.recover")(function* (
       message: "The recovery transition exceeds the commit operation limit.",
     });
 
-  const ops: Array<CreateDiff["ops"][number]> = [];
+  const ops = Arr.map(update.writes, describeWrite);
 
-  for (const write of update.writes) {
-    if (write.action !== WriteOpAction.Create)
+  for (const op of ops) {
+    if (op.cid === null) continue;
+    const bytes = blocks.get(op.cid);
+
+    if (bytes === undefined)
       return yield* new RepositoryError({
         operation: "verify",
-        message: "The recovery snapshot updates or removes an existing record.",
+        message: "The recovery snapshot is missing a record block.",
       });
 
-    ops.push({
-      action: "create",
-      path: `${write.collection}/${write.rkey}`,
-      cid: write.cid,
-    });
+    update.commit.relevantBlocks.set(op.cid, bytes);
   }
 
   const car = yield* exportCar(
@@ -495,7 +627,7 @@ export const recover = Effect.fn("SignedRepo.recover")(function* (
       message: "The recovery diff exceeds the commit event size limit.",
     });
 
-  const diff: CreateDiff = {
+  const diff: RepoDiff = {
     repo: did,
     commit: update.commit.cid,
     rev: update.commit.rev,

@@ -1,8 +1,10 @@
 /**
  * Specializes generated AT Protocol repository endpoints with caller-supplied
- * record codecs. The endpoint envelopes come from the bundled Lexicons.
+ * record codecs. Use {@link streamRecords} to follow collection pages.
  */
-import { Schema, String as Text } from "effect";
+import { Data, Effect, Option, Schema, Stream, String as Text } from "effect";
+import { XrpcClient } from "./XrpcClient.js";
+import type { ParamsInput } from "./XrpcTypes.js";
 import { endpoints } from "./RepoLexicons.js";
 import { AtUri, Nsid } from "./Syntax.js";
 import * as XrpcBody from "./XrpcBody.js";
@@ -10,6 +12,7 @@ import * as XrpcBody from "./XrpcBody.js";
 const get = endpoints["com.atproto.repo.getRecord"];
 const list = endpoints["com.atproto.repo.listRecords"];
 const create = endpoints["com.atproto.repo.createRecord"];
+const put = endpoints["com.atproto.repo.putRecord"];
 
 const recordUri = AtUri.check(
   Schema.makeFilter((uri) => Text.split(uri, "/").length === 5, {
@@ -76,6 +79,58 @@ export const listRecords = <S extends Schema.Top>(record: S) => ({
 });
 
 /**
+ * A list response repeated a continuation cursor already used by this stream.
+ * The cursor identifies the loop in the server's pagination.
+ */
+export class RepeatedCursor extends Data.TaggedError("RepoRepeatedCursor")<{
+  readonly cursor: string;
+}> {}
+
+/**
+ * Stream a collection's decoded records in the order returned by its PDS.
+ * Provide `XrpcClient` and any services required by the record codec.
+ *
+ * **Details**
+ *
+ * Each run starts at the supplied cursor, or at the first page when omitted.
+ * It fetches pages on demand, including through empty pages with a cursor,
+ * and fails with {@link RepeatedCursor} if the server cycles through cursors.
+ */
+export const streamRecords = <S extends Schema.Top>(
+  record: S,
+  options: {
+    readonly origin: string;
+    readonly params: ParamsInput<typeof list>;
+  },
+) => {
+  const endpoint = listRecords(record);
+  const { origin, params } = options;
+
+  return Stream.suspend(() => {
+    const seen = new Set<string>();
+
+    return Stream.paginate(
+      params.cursor,
+      Effect.fnUntraced(function* (cursor: string | undefined) {
+        if (cursor !== undefined) seen.add(cursor);
+
+        const client = yield* XrpcClient;
+
+        const page = yield* client.query(endpoint, {
+          origin,
+          params: cursor === undefined ? params : { ...params, cursor },
+        });
+
+        if (page.cursor !== undefined && seen.has(page.cursor))
+          return yield* new RepeatedCursor({ cursor: page.cursor });
+
+        return [page.records, Option.fromNullishOr(page.cursor)] as const;
+      }),
+    );
+  });
+};
+
+/**
  * Describe an authenticated write to an account's PDS. Supply a schema that
  * encodes a JSON object with `$type`. For binary fields or CID links, the
  * schema encodes the JSON `$bytes` or `$link` object. The caller supplies
@@ -94,3 +149,28 @@ export const createRecord = <S extends Schema.Top>(record: S) => ({
     create.output.schema.mapFields((fields) => ({ ...fields, uri: recordUri })),
   ),
 });
+
+/**
+ * Describe an authenticated upsert at a fixed record key. Pass the current
+ * CID as `swapRecord` to update only that version, or null to require an
+ * unused key. Supply a codec that encodes an object with a collection `$type`.
+ */
+export const putRecord = <S extends Schema.Top>(record: S) => ({
+  ...put,
+  input: XrpcBody.json(
+    put.input.schema.mapFields((fields) => ({
+      ...fields,
+      record: writeRecord.pipe(Schema.decodeTo(record)),
+    })),
+  ),
+  output: XrpcBody.json(
+    put.output.schema.mapFields((fields) => ({ ...fields, uri: recordUri })),
+  ),
+});
+
+/**
+ * Describe an authenticated deletion by repository, collection, and record
+ * key. Supply `swapRecord` to require a particular CID before deleting.
+ * A response may omit `commit` when the record was already absent.
+ */
+export const deleteRecord = endpoints["com.atproto.repo.deleteRecord"];

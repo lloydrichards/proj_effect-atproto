@@ -24,16 +24,24 @@ export const getRepo: Omit<typeof Sync.getRepo, "errors"> & {
   errors: [...Sync.getRepo.errors, "InvalidRequest", "InternalServerError"],
 };
 
-/** Validates a create-only commit emitted by the demo PDS or Relay. */
+/** Validates a commit emitted by the demo PDS or Relay. */
 export const Commit = CoreCommit.mapFields((fields) => ({
   ...fields,
   seq: fields.seq.check(Schema.isGreaterThan(0)),
   repo: fields.repo.pipe(Schema.decodeTo(Schema.String)),
   ops: fields.ops.pipe(
     Schema.refine(
-      (ops): ops is SignedRepo.CreateDiff["ops"] =>
-        Arr.every(ops, (op) => op.action === "create" && op.cid !== null),
-      { description: "create operations with record CIDs" },
+      (ops): ops is SignedRepo.RepoDiff["ops"] =>
+        Arr.every(ops, (op) =>
+          op.action === "delete"
+            ? op.cid === null
+            : (op.action === "create" || op.action === "update") &&
+              op.cid !== null,
+        ),
+      {
+        description:
+          "create and update operations with a CID or delete operations with a null CID",
+      },
     ),
   ),
   rebase: Schema.Literal(false),
@@ -44,7 +52,7 @@ export const Commit = CoreCommit.mapFields((fields) => ({
 export type Commit = typeof Commit.Type;
 
 /**
- * Public demo feed for create commits and informational messages.
+ * Public demo feed for repository commits and informational messages.
  * Omit the cursor to follow only new commits.
  */
 export const subscribeRepos = {

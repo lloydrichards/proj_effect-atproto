@@ -277,3 +277,118 @@ it("requires all record blocks in a recovery snapshot", () =>
       expect(snapshot.head?.cid.equals(staged.diff.commit)).toBe(true);
     }).pipe(Effect.provide(SignedRepo.Repository.layer)),
   ));
+
+it("verifies edits and deletes, preserves shared blocks, and recovers their net effect", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const repositories = yield* SignedRepo.Repository;
+      const key = yield* Effect.promise(() => Secp256k1Keypair.create());
+      const empty = yield* repositories.open(did, null);
+      const first = yield* empty.stageCreate(key, collection, firstKey, record);
+      const one = yield* repositories.open(did, first.snapshot);
+      const second = yield* one.stageCreate(key, collection, secondKey, record);
+      const two = yield* repositories.open(did, second.snapshot);
+      const replacement = { ...record, text: "Edited text" };
+
+      const edited = yield* two.stageUpdate(
+        key,
+        collection,
+        firstKey,
+        replacement,
+      );
+
+      expect(edited.diff.ops).toEqual([
+        {
+          action: "update",
+          path: `${collection}/${firstKey}`,
+          cid: edited.recordCid,
+          prev: first.recordCid,
+        },
+      ]);
+
+      const badEdit = yield* repositories
+        .verify(did, key.did(), second.snapshot, {
+          ...edited.diff,
+          ops: [
+            {
+              action: "update",
+              path: `${collection}/${firstKey}`,
+              cid: edited.recordCid,
+              prev: edited.recordCid,
+            },
+          ],
+        })
+        .pipe(Effect.flip);
+
+      expect(badEdit.message).toBe(
+        "The event operations do not match the verified repo diff.",
+      );
+
+      const verified = yield* repositories.verify(
+        did,
+        key.did(),
+        second.snapshot,
+        edited.diff,
+      );
+
+      const current = yield* repositories.open(did, verified);
+      const remaining = yield* current.getRecord(collection, secondKey);
+
+      expect(remaining?.cid).toEqual(first.recordCid);
+
+      const removed = yield* current.stageDelete(key, collection, secondKey);
+
+      if (removed === null)
+        return yield* Effect.die("Expected a signed delete.");
+
+      expect(removed.diff.ops).toEqual([
+        {
+          action: "delete",
+          path: `${collection}/${secondKey}`,
+          cid: null,
+          prev: second.recordCid,
+        },
+      ]);
+
+      const final = yield* repositories.verify(
+        did,
+        key.did(),
+        verified,
+        removed.diff,
+      );
+
+      const recovered = yield* repositories.recover(
+        did,
+        key.did(),
+        second.snapshot,
+        final,
+      );
+
+      expect(recovered.diff.ops).toEqual([
+        ...edited.diff.ops,
+        ...removed.diff.ops,
+      ]);
+
+      const replayed = yield* repositories.verify(
+        did,
+        key.did(),
+        second.snapshot,
+        recovered.diff,
+      );
+
+      const head = yield* repositories.open(did, replayed);
+      const found = yield* head.getRecord(collection, firstKey);
+
+      if (found === null)
+        return yield* Effect.die("Expected the edited record after replay.");
+
+      expect(yield* decodeRecord(found.bytes)).toEqual(replacement);
+      expect(yield* head.getRecord(collection, secondKey)).toBeNull();
+      expect(yield* head.stageDelete(key, collection, secondKey)).toBeNull();
+      expect(
+        yield* head
+          .stageUpdate(key, collection, secondKey, record)
+          .pipe(Effect.flip),
+      ).toBeInstanceOf(SignedRepo.RecordNotFound);
+    }).pipe(Effect.provide(SignedRepo.Repository.layer)),
+  ));

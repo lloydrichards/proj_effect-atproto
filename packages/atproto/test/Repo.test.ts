@@ -1,4 +1,4 @@
-import { Effect, Layer, Schema } from "effect";
+import { Array as Arr, Effect, Layer, Schema, Stream } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { expect, expectTypeOf, it, vi } from "vitest";
 import { Repo, XrpcClient } from "../src/index.js";
@@ -17,6 +17,15 @@ const record = Schema.Struct({
 });
 
 const value = { $type: collection, count: "42" };
+
+const readJsonBody = Effect.fnUntraced(function* (body: RequestInit["body"]) {
+  if (!(body instanceof Uint8Array))
+    return yield* Effect.die("Expected a JSON request body");
+
+  return yield* Schema.decodeEffect(Schema.fromJsonString(Schema.JsonObject))(
+    new TextDecoder().decode(body),
+  );
+});
 
 const run = <A, E>(
   program: Effect.Effect<A, E, XrpcClient>,
@@ -108,6 +117,79 @@ it("passes an opaque pagination cursor through and rejects an out-of-range limit
   );
 });
 
+it("fetches collection pages on demand and continues through empty pages", () => {
+  const first = { uri, cid, value };
+  const second = { uri: `at://${repo}/${collection}/second`, cid, value };
+
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      Response.json({ records: [first], cursor: "empty/+" }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ records: [first], cursor: "empty/+" }),
+    )
+    .mockResolvedValueOnce(Response.json({ records: [], cursor: "next" }))
+    .mockResolvedValueOnce(Response.json({ records: [second] }));
+
+  const records = Repo.streamRecords(record, {
+    origin,
+    params: { repo, collection, limit: 1, reverse: true },
+  });
+
+  return run(
+    Effect.gen(function* () {
+      const preview = yield* records.pipe(Stream.take(1), Stream.runCollect);
+
+      const decoded = { $type: collection, count: 42 };
+
+      expect(preview).toEqual([{ ...first, value: decoded }]);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(yield* Stream.runCollect(records)).toEqual([
+        { ...first, value: decoded },
+        { ...second, value: decoded },
+      ]);
+
+      const cursors = Arr.map(request.mock.calls, ([url]) => {
+        if (!(url instanceof URL)) throw new Error("Expected a request URL.");
+
+        const params = url.searchParams;
+
+        expect(params.get("repo")).toBe(repo);
+        expect(params.get("collection")).toBe(collection);
+        expect(params.get("limit")).toBe("1");
+        expect(params.get("reverse")).toBe("true");
+
+        return params.get("cursor");
+      });
+
+      expect(cursors).toEqual([null, null, "empty/+", "next"]);
+    }),
+    request,
+  );
+});
+
+it("fails a cursor cycle even when the repeated cursor is the starting cursor", () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ records: [], cursor: "next" }))
+    .mockResolvedValueOnce(Response.json({ records: [], cursor: "resume" }));
+
+  return run(
+    Effect.gen(function* () {
+      const error = yield* Repo.streamRecords(record, {
+        origin,
+        params: { repo, collection, cursor: "resume" },
+      }).pipe(Stream.runCollect, Effect.flip);
+
+      expect(error).toBeInstanceOf(Repo.RepeatedCursor);
+      expect(error).toHaveProperty("cursor", "resume");
+      expect(request).toHaveBeenCalledTimes(2);
+    }),
+    request,
+  );
+});
+
 it("decodes the external commit schema and keeps new validation statuses open", () => {
   const commit = { cid, rev: "3jzfcijpj2z2a" };
 
@@ -163,6 +245,48 @@ it("rejects a record whose encoded shape omits its type", () => {
   );
 });
 
+it("encodes a nullable record precondition for put and accepts an absent delete commit", () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ uri, cid }))
+    .mockResolvedValueOnce(Response.json({}));
+
+  return run(
+    Effect.gen(function* () {
+      const xrpc = yield* XrpcClient;
+      const input = { repo, collection, rkey } as const;
+
+      const result = yield* xrpc.procedure(Repo.putRecord(record), {
+        origin,
+        input: {
+          ...input,
+          swapRecord: null,
+          record: { $type: collection, count: 42 },
+        },
+      });
+
+      expect(result).toEqual({ uri, cid });
+      expect(yield* readJsonBody(request.mock.calls[0]?.[1]?.body)).toEqual({
+        ...input,
+        record: value,
+        swapRecord: null,
+      });
+
+      const deleted = yield* xrpc.procedure(Repo.deleteRecord, {
+        origin,
+        input: { ...input, swapRecord: cid },
+      });
+
+      expect(deleted).toEqual({});
+      expect(request.mock.calls[1]?.[0]).toHaveProperty(
+        "pathname",
+        "/xrpc/com.atproto.repo.deleteRecord",
+      );
+    }),
+    request,
+  );
+});
+
 it("encodes the record on create and reports InvalidSwap as a declared error", () => {
   const request = vi
     .fn<typeof fetch>()
@@ -188,14 +312,7 @@ it("encodes the record on create and reports InvalidSwap as a declared error", (
       );
 
       const [call] = request.mock.calls;
-      const body = call?.[1]?.body;
-
-      if (!(body instanceof Uint8Array))
-        return yield* Effect.die("Expected a JSON request body");
-
-      const data = yield* Schema.decodeEffect(
-        Schema.fromJsonString(Schema.JsonObject),
-      )(new TextDecoder().decode(body));
+      const data = yield* readJsonBody(call?.[1]?.body);
 
       expect(call?.[0]).toHaveProperty(
         "href",

@@ -51,6 +51,12 @@ An unauthenticated WebSocket to `/xrpc/com.atproto.sync.subscribeRepos?cursor=0`
 
 Browser writes are allowed from `http://127.0.0.1:3000` by default. Set `CLIENT_ORIGIN` to the frontend's exact origin if it runs on another host or port. See the [browser demo](../client/README.md).
 
+## Edit and delete posts
+
+Send authenticated `com.atproto.repo.putRecord` and `com.atproto.repo.deleteRecord` requests to the owning PDS. Both take `repo`, `collection`, and `rkey`. A put also takes the complete post record. Pass the record's current CID in `swapRecord` to detect a stale write. An unmatched precondition returns `InvalidSwap`. Without a precondition, put inserts or replaces the post and delete succeeds even when the post is already absent.
+
+The browser requests `repo:app.bsky.feed.post` for all three write actions. Existing create-only grants still allow publishing. Each changed repository commits its snapshot and signed public event together.
+
 ## Read public records
 
 After creating a post, use the last segment of its returned `uri` as `RECORD_KEY`. Pass your local DID as `repo`, or use the configured handle in OAuth mode. Both reads are public and return AT URIs with the account's DID.

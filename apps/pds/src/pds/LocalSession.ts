@@ -9,12 +9,12 @@ import {
   type AccountRequest,
 } from "effect-atproto";
 import { Effect, Layer, Redacted } from "effect";
-import { CreatePostScope } from "./Contract.js";
+import { PostWriteScope } from "./Contract.js";
 
 const encode = new TextEncoder();
 const nonce = "local-pds-session";
 
-/** Verify the configured test token and grant text-post creation for one DID. */
+/** Verify the configured test token and grant text-post writes for one DID. */
 export const localSession = (did: string, token: Redacted.Redacted) => {
   const expected = encode.encode(`Bearer ${Redacted.value(token)}`);
 
@@ -34,7 +34,7 @@ export const localSession = (did: string, token: Redacted.Redacted) => {
     )
       return yield* new AccountChallenge({ reason: "InvalidToken", nonce });
 
-    return { account: { did, scopes: [CreatePostScope] }, nonce };
+    return { account: { did, scopes: [PostWriteScope] }, nonce };
   });
 
   return Layer.succeed(AccountVerifier, { verify });

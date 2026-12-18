@@ -1,13 +1,21 @@
 import type { OAuthSession } from "@atproto/oauth-client-browser";
-import { Identity, XrpcClient, XrpcSession } from "effect-atproto";
+import {
+  Identity,
+  XrpcClient,
+  XrpcSession,
+  type XrpcError,
+} from "effect-atproto";
 import { resolveHandle } from "@repo/domain/Identity";
 import {
   createRecord,
-  CreatePostScope,
+  deleteRecord,
+  putRecord,
+  PostWriteScope,
   PostCollection,
   TextPost,
   type PostCreated,
 } from "@repo/domain/Post";
+import type { TimelinePost } from "@repo/domain/Timeline";
 import {
   Array as Arr,
   Context,
@@ -18,6 +26,7 @@ import {
   Predicate,
   Ref,
   Schema,
+  String as Text,
 } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import {
@@ -27,7 +36,7 @@ import {
 } from "./PreviewTransport";
 import { accounts, browserRequest, BrowserXrpc } from "./services";
 
-const scope = "atproto " + CreatePostScope;
+const scope = "atproto " + PostWriteScope;
 const decodePost = Schema.decodeUnknownEffect(TextPost);
 const previewAccountKey = "atproto-preview-account";
 
@@ -101,6 +110,32 @@ const BrowserIdentity = Layer.unwrap(
   ),
 ).pipe(Layer.provide([BrowserXrpc, FetchHttpClient.layer]));
 
+/** The verified account selected for the demo's writes. */
+export const SessionAccount = Schema.Struct({
+  handle: Schema.String,
+  did: Schema.String,
+});
+
+/** The display handle and DID of the verified session. */
+export type SessionAccount = typeof SessionAccount.Type;
+
+const finishWrite = <A>(request: Effect.Effect<A, XrpcError>) =>
+  request.pipe(
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.timeout("8 seconds"),
+    Effect.mapError((error) => {
+      if (Predicate.isTagged(error, "XrpcRemoteError")) {
+        if (error.status === 401 || error.status === 403)
+          return "Sign in again to grant this account permission to write posts.";
+
+        if (error.reason.code === "InvalidSwap")
+          return "This post has changed. Cancel and reopen it to use the latest version.";
+      }
+
+      return "The write could not be confirmed. Check the timeline before trying again.";
+    }),
+  );
+
 /**
  * Manage the Effect UI composer's active account and send its authorized writes.
  * The official browser client owns persistence and OAuth token exchange.
@@ -108,13 +143,20 @@ const BrowserIdentity = Layer.unwrap(
 export class BrowserLogin extends Context.Service<
   BrowserLogin,
   {
-    readonly restore: Effect.Effect<string | null, string>;
-    readonly select: (handle: string) => Effect.Effect<string | null, string>;
+    readonly restore: Effect.Effect<SessionAccount | null, string>;
+    readonly select: (
+      handle: string,
+    ) => Effect.Effect<SessionAccount | null, string>;
     readonly begin: (handle: string) => Effect.Effect<void, string>;
     readonly publish: (
       handle: string,
       text: string,
     ) => Effect.Effect<PostCreated, string>;
+    readonly edit: (
+      post: TimelinePost,
+      text: string,
+    ) => Effect.Effect<void, string>;
+    readonly remove: (post: TimelinePost) => Effect.Effect<void, string>;
   }
 >()("@repo/client/BrowserLogin") {
   static readonly layer = Layer.effect(
@@ -195,7 +237,7 @@ export class BrowserLogin extends Context.Service<
             localStorage.setItem(previewAccountKey, session.did),
           );
 
-        return identity.handle;
+        return { handle: identity.handle, did: session.did };
       });
 
       const restore = Effect.gen(function* () {
@@ -229,7 +271,7 @@ export class BrowserLogin extends Context.Service<
       ) {
         const saved = yield* Ref.get(active);
 
-        if (saved?.handle === handle) return handle;
+        if (saved?.handle === handle) return { handle, did: saved.session.did };
 
         yield* Ref.set(active, null);
 
@@ -260,6 +302,39 @@ export class BrowserLogin extends Context.Service<
         );
       });
 
+      const boundClient = Effect.fn("BrowserLogin.boundClient")(function* (
+        session: OAuthSession,
+      ) {
+        const { aud } = yield* Effect.tryPromise({
+          try: () => session.getTokenInfo(),
+          catch: () => "Your session has expired. Sign in again.",
+        });
+
+        // Use the absolute target so a retry stays bound to the original PDS after refresh.
+        const resource: {
+          fetchHandler(url: string, init?: RequestInit): Promise<Response>;
+        } = session;
+
+        return yield* XrpcSession.client({
+          origin: aud,
+          send: (url, init) =>
+            Effect.tryPromise({
+              try: () => resource.fetchHandler(url, init),
+              catch: (cause) => new AuthenticatedRequestFailed({ cause }),
+            }),
+        }).pipe(
+          Effect.mapError(() => "Couldn’t verify the signed-in account."),
+        );
+      });
+
+      const textPost = (text: string, createdAt: string) =>
+        decodePost({ $type: PostCollection, text, createdAt }).pipe(
+          Effect.mapError(
+            () =>
+              "Post text must fit within 300 graphemes and 3000 UTF-8 bytes.",
+          ),
+        );
+
       const publish = Effect.fn("BrowserLogin.publish")(function* (
         handle: string,
         text: string,
@@ -273,62 +348,63 @@ export class BrowserLogin extends Context.Service<
 
         const { session } = signedIn;
         const now = yield* DateTime.now;
+        const record = yield* textPost(text, DateTime.formatIso(now));
+        const account = yield* boundClient(session);
 
-        const record = yield* decodePost({
-          $type: PostCollection,
-          text,
-          createdAt: DateTime.formatIso(now),
-        }).pipe(
-          Effect.mapError(
-            () =>
-              "Post text must fit within 300 graphemes and 3000 UTF-8 bytes.",
-          ),
-        );
-
-        const { aud } = yield* Effect.tryPromise({
-          try: () => session.getTokenInfo(),
-          catch: () => "Your session has expired. Sign in again to publish.",
-        });
-
-        // The SDK documents absolute URLs, but its declaration accepts paths.
-        // An absolute target keeps a retry bound to the original PDS after refresh.
-        const resource: {
-          fetchHandler(url: string, init?: RequestInit): Promise<Response>;
-        } = session;
-
-        const account = yield* XrpcSession.client({
-          origin: aud,
-          send: (url, init) =>
-            Effect.tryPromise({
-              try: () => resource.fetchHandler(url, init),
-              catch: (cause) => new AuthenticatedRequestFailed({ cause }),
-            }),
-        }).pipe(
-          Effect.mapError(() => "Couldn’t verify the signed-in account."),
-        );
-
-        return yield* account
-          .procedure(createRecord, {
+        return yield* finishWrite(
+          account.procedure(createRecord, {
             input: { repo: session.did, collection: PostCollection, record },
-          })
-          .pipe(
-            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-            Effect.timeout("8 seconds"),
-            Effect.mapError((error) => {
-              if (Predicate.isTagged(error, "XrpcRemoteError")) {
-                if (error.status === 401)
-                  return "Your session has expired. Sign in again to publish.";
-
-                if (error.status === 403)
-                  return "This account hasn’t granted permission to publish.";
-              }
-
-              return "The write could not be confirmed. Check the timeline before trying again.";
-            }),
-          );
+          }),
+        );
       });
 
-      return BrowserLogin.of({ restore, select, begin, publish });
+      const postTarget = Effect.fnUntraced(function* (post: TimelinePost) {
+        const signedIn = yield* Ref.get(active);
+
+        if (signedIn?.session.did !== post.author)
+          return yield* Effect.fail(
+            "Sign in as the author to change this post.",
+          );
+
+        const prefix = `at://${post.author}/${PostCollection}/`;
+
+        if (!Text.startsWith(post.uri, prefix))
+          return yield* Effect.fail("This post has an invalid repository URI.");
+
+        const client = yield* boundClient(signedIn.session);
+
+        return {
+          client,
+          input: {
+            repo: post.author,
+            collection: PostCollection,
+            rkey: Text.slice(post.uri, prefix.length),
+            swapRecord: post.cid,
+          },
+        };
+      });
+
+      const edit = Effect.fn("BrowserLogin.edit")(function* (
+        post: TimelinePost,
+        text: string,
+      ) {
+        const record = yield* textPost(text, post.createdAt);
+        const { client, input } = yield* postTarget(post);
+
+        yield* finishWrite(
+          client.procedure(putRecord, { input: { ...input, record } }),
+        );
+      });
+
+      const remove = Effect.fn("BrowserLogin.remove")(function* (
+        post: TimelinePost,
+      ) {
+        const { client, input } = yield* postTarget(post);
+
+        yield* finishWrite(client.procedure(deleteRecord, { input }));
+      });
+
+      return BrowserLogin.of({ restore, select, begin, publish, edit, remove });
     }),
   ).pipe(Layer.provide([BrowserXrpc, BrowserIdentity]));
 }
