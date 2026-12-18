@@ -155,6 +155,13 @@ export default defineConfig({
       }
     },
     {
+      // The optional peer is resolved at runtime so browser bundles can omit it.
+      "files": ["packages/atproto/src/internal/signedRepo.ts"],
+      "rules": {
+        "typescript/no-unsafe-type-assertion": "off"
+      }
+    },
+    {
       // The router binds checked descriptors to erased handlers and preserves request-local services.
       "files": ["packages/atproto/src/XrpcServer.ts"],
       "rules": {

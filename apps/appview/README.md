@@ -11,7 +11,7 @@ APPVIEW_DB=/tmp/atproto-appview.sqlite bun run --cwd apps/appview start
 curl 'http://127.0.0.1:9004/xrpc/com.example.appview.getTimeline?limit=10'
 ```
 
-The query returns a `posts` array with each record's AT URI, CID, author DID, text, and creation time. It orders posts by creation time, newest first, with AT URI breaking ties. The default limit is 30 and the accepted range is 1 to 100. Use the same database path and Relay origin across restarts. The consumer saves each batch of indexed posts and its Relay cursor in one transaction.
+The query returns a `posts` array with each record's AT URI, CID, author DID, text, and creation time. It orders posts by creation time, newest first, with AT URI breaking ties. The default limit is 30 and the accepted range is 1 to 100. When a response includes a `cursor`, pass it as a query parameter with the same limit to read older entries. The cursor is exclusive. Use the same database path and Relay origin across restarts. The consumer inserts and updates posts by AT URI, removes deleted posts, and advances its Relay cursor in the same transaction. A fresh index reaches the same timeline by replaying the Relay log.
 
 Copy [.env.example](.env.example) to `.env` to change the listen address or `RELAY_ORIGIN`. Start without `APPVIEW_DB` to run the [health endpoint](http://127.0.0.1:9004/health) on its own.
 

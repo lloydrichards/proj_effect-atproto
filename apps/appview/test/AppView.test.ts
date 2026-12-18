@@ -2,7 +2,12 @@ import { Secp256k1Keypair } from "@atproto/crypto";
 import { BunFileSystem, BunHttpServer } from "@effect/platform-bun";
 import { SqliteClient } from "@effect/sql-sqlite-bun";
 import { XrpcClient } from "effect-atproto";
-import { PostCollection } from "@repo/domain/Post";
+import {
+  deleteRecord,
+  getRecord,
+  PostCollection,
+  putRecord,
+} from "@repo/domain/Post";
 import { subscribeRepos } from "@repo/domain/RepoStream";
 import { getTimeline } from "@repo/domain/Timeline";
 import {
@@ -35,6 +40,11 @@ import { AppViewStore } from "../src/Store.js";
 
 const token = Text.repeat("c", 64);
 const Core = XrpcClient.layer.pipe(Layer.provide(FetchHttpClient.layer));
+
+const authorized = Effect.provideService(FetchHttpClient.RequestInit, {
+  headers: { authorization: `Bearer ${token}` },
+});
+
 const timestamp = "2026-12-17T12:00:00Z";
 const later = "2026-12-17T07:30:00-05:00";
 
@@ -61,7 +71,7 @@ const startPds = Effect.fn("Test.startPds")(function* (
   directory: string,
   label: "a" | "b",
 ) {
-  const did = "did:plc:" + Text.repeat(label, 24);
+  const did = `did:plc:${Text.repeat(label, 24)}` as const;
   const key = yield* Effect.promise(() => Secp256k1Keypair.create());
 
   const repo = PdsRepository.layer({ did, key }).pipe(
@@ -123,11 +133,7 @@ const post = Effect.fn("Test.post")(function* (
         record: { $type: PostCollection, text, createdAt },
       },
     })
-    .pipe(
-      Effect.provideService(FetchHttpClient.RequestInit, {
-        headers: { authorization: `Bearer ${token}` },
-      }),
-    );
+    .pipe(authorized);
 
   return {
     uri: result.uri,
@@ -138,11 +144,14 @@ const post = Effect.fn("Test.post")(function* (
   };
 });
 
-const readTimeline = (origin: string, limit?: number) =>
+const readTimeline = (
+  origin: string,
+  params: { readonly limit?: number; readonly cursor?: string } = {},
+) =>
   XrpcClient.use((client) =>
     client.query(getTimeline, {
       origin,
-      params: limit === undefined ? {} : { limit },
+      params,
     }),
   );
 
@@ -161,7 +170,7 @@ const waitForPosts = Effect.fn("Test.waitForPosts")(function* (
 });
 
 it(
-  "indexes both PDSes and resumes the inclusive Relay cursor without duplicate posts",
+  "replays creates, edits, and deletes from both PDSes across restarts and a fresh index",
   () =>
     Effect.runPromise(
       Effect.gen(function* () {
@@ -231,12 +240,101 @@ it(
               first,
               third,
             ]);
-            expect(yield* readTimeline(restarted, 1)).toEqual({
-              posts: [second],
-            });
+            const page = yield* readTimeline(restarted, { limit: 1 });
+
+            expect(page.posts).toEqual([second]);
+            expect(page.cursor).toEqual(expect.any(String));
           }),
         );
         expect(cursors).toEqual(["0", "2"]);
+
+        const client = yield* XrpcClient;
+
+        const firstTarget = {
+          repo: a.did,
+          collection: PostCollection,
+          rkey: Text.slice(
+            first.uri,
+            `at://${a.did}/${PostCollection}/`.length,
+          ),
+          swapRecord: first.cid,
+        };
+
+        const thirdTarget = {
+          repo: b.did,
+          collection: PostCollection,
+          rkey: Text.slice(
+            third.uri,
+            `at://${b.did}/${PostCollection}/`.length,
+          ),
+          swapRecord: third.cid,
+        };
+
+        const text = "Edited while AppView was down";
+
+        const edit = yield* client
+          .procedure(putRecord, {
+            origin: a.origin,
+            input: {
+              ...firstTarget,
+              record: {
+                $type: PostCollection,
+                text,
+                createdAt: first.createdAt,
+              },
+            },
+          })
+          .pipe(authorized);
+
+        const stale = yield* client
+          .procedure(deleteRecord, { origin: a.origin, input: firstTarget })
+          .pipe(authorized, Effect.flip);
+
+        expect(stale).toHaveProperty("reason.code", "InvalidSwap");
+
+        const foreign = yield* client
+          .procedure(deleteRecord, { origin: a.origin, input: thirdTarget })
+          .pipe(authorized, Effect.flip);
+
+        expect(foreign).toHaveProperty("reason.code", "Forbidden");
+
+        yield* client
+          .procedure(deleteRecord, { origin: b.origin, input: thirdTarget })
+          .pipe(authorized);
+
+        const absent = yield* client
+          .query(getRecord, {
+            origin: b.origin,
+            params: {
+              repo: thirdTarget.repo,
+              collection: thirdTarget.collection,
+              rkey: thirdTarget.rkey,
+            },
+          })
+          .pipe(Effect.flip);
+
+        expect(absent).toHaveProperty("reason.code", "RecordNotFound");
+
+        const expected = [second, { ...first, cid: edit.cid, text }];
+
+        for (const path of [database, directory + "/rebuilt.sqlite"]) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const view = yield* startAppView(path, relay, []);
+              let page = yield* readTimeline(view);
+
+              while (
+                page.posts.length !== expected.length ||
+                !Arr.some(page.posts, (post) => post.cid === edit.cid)
+              ) {
+                yield* Effect.sleep("25 millis");
+                page = yield* readTimeline(view);
+              }
+
+              expect(page.posts).toEqual(expected);
+            }),
+          );
+        }
 
         // Keep the saved sequence but give it the identity of another log's commit.
         yield* SqlClient.SqlClient.use(
@@ -270,9 +368,7 @@ it(
             });
           });
 
-        expect(yield* readTimeline(unchanged)).toEqual({
-          posts: [second, first, third],
-        });
+        expect(yield* readTimeline(unchanged)).toEqual({ posts: expected });
       }).pipe(
         Effect.scoped,
         Effect.provide([Core, BunFileSystem.layer]),
@@ -281,6 +377,81 @@ it(
     ),
   20_000,
 );
+
+it("paginates by exact creation time and URI across concurrent inserts", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const origin = yield* launch(AppViewRoutes);
+      const store = yield* AppViewStore;
+      const did = "did:plc:" + Text.repeat("a", 24);
+
+      const entry = (key: string, createdAt: string) => ({
+        uri: `at://${did}/${PostCollection}/${key}`,
+        cid: key,
+        author: did,
+        text: key,
+        createdAt,
+      });
+
+      const first = entry("a", "2026-12-17T12:00:00.0009Z");
+      const second = entry("b", "2026-12-17T07:00:00.00090-05:00");
+      const third = entry("c", "2026-12-17T12:00:00.0008Z");
+
+      yield* store.apply(0, { seq: 1, commitCid: "one" }, [
+        third,
+        second,
+        first,
+      ]);
+
+      const page = yield* readTimeline(origin, { limit: 1 });
+
+      expect(page.posts).toEqual([first]);
+
+      if (page.cursor === undefined)
+        return yield* Effect.die("Expected a cursor");
+
+      const newer = entry("new", "2026-12-17T12:00:01Z");
+
+      yield* store.apply(1, { seq: 2, commitCid: "two" }, [newer]);
+
+      const next = yield* readTimeline(origin, {
+        limit: 1,
+        cursor: page.cursor,
+      });
+
+      expect(next.posts).toEqual([second]);
+
+      if (next.cursor === undefined)
+        return yield* Effect.die("Expected a cursor");
+
+      expect(
+        yield* readTimeline(origin, { limit: 1, cursor: next.cursor }),
+      ).toEqual({
+        posts: [third],
+      });
+      expect(yield* readTimeline(origin)).toEqual({
+        posts: [newer, first, second, third],
+      });
+
+      const error = yield* readTimeline(origin, { cursor: "invalid!" }).pipe(
+        Effect.flip,
+      );
+
+      expect(error._tag).toBe("XrpcRemoteError");
+      expect(error).toHaveProperty("status", 400);
+      expect(error).toHaveProperty("reason._tag", "Declared");
+      expect(error).toHaveProperty("reason.code", "InvalidCursor");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        Core,
+        AppViewStore.layer("http://relay.example").pipe(
+          Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+        ),
+      ]),
+      Effect.timeout("5 seconds"),
+    ),
+  ));
 
 it("indexes posts that the Relay recovered from a pruned upstream stream", () =>
   Effect.runPromise(
@@ -371,19 +542,27 @@ it("rolls back both the posts and Relay cursor when a commit fails partway throu
         createdAt: "2026-12-17T07:00:00.0009-05:00",
       };
 
-      const next = { seq: 1, commitCid: "commit" };
+      const old = { ...first, uri: `at://${author}/${PostCollection}/old` };
+      const current = { seq: 1, commitCid: "current" };
+      const next = { seq: 2, commitCid: "commit" };
+
+      yield* store.apply(0, current, [old]);
 
       yield* sql`CREATE TRIGGER test_insert_failure BEFORE INSERT ON appview_post
         WHEN NEW.text = 'second' BEGIN SELECT RAISE(ABORT, 'test insert failure'); END`;
-      const failure = yield* Effect.flip(store.apply(0, next, [first, second]));
+
+      const failure = yield* Effect.flip(
+        store.apply(1, next, [first, second], [old.uri]),
+      );
+
       expect(failure._tag).toBe("AppViewStoreError");
-      expect(yield* store.checkpoint).toEqual({ seq: 0, commitCid: null });
-      expect(yield* store.timeline(30)).toEqual([]);
+      expect(yield* store.checkpoint).toEqual(current);
+      expect(yield* store.timeline(30)).toEqual({ posts: [old] });
 
       yield* sql`DROP TRIGGER test_insert_failure`;
-      yield* store.apply(0, next, [first, second]);
+      yield* store.apply(1, next, [first, second], [old.uri]);
       expect(yield* store.checkpoint).toEqual(next);
-      expect(yield* store.timeline(30)).toEqual([second, first]);
+      expect(yield* store.timeline(30)).toEqual({ posts: [second, first] });
     }).pipe(
       Effect.provide(
         AppViewStore.layer("http://relay.test").pipe(

@@ -50,6 +50,17 @@ interface PostPage {
   readonly cursor?: string;
 }
 
+interface CommitMeta {
+  readonly cid: string;
+  readonly rev: string;
+}
+
+interface WriteTarget {
+  readonly rkey: string;
+  readonly swapCommit?: string;
+  readonly swapRecord?: string | null;
+}
+
 const snapshotChunkSize = 1024 * 1024;
 
 const CommitBody = LexCbor.from(Commit.mapFields(Struct.omit(["seq"])));
@@ -69,6 +80,18 @@ export class PdsRepository extends Context.Service<
       rkey: string | undefined,
       swap: string | undefined,
     ) => Effect.Effect<PostCreated, WriteRejected | RepositoryError>;
+    /** Insert or replace a post at a fixed key, checking any supplied swaps. */
+    readonly put: (
+      post: TextPost,
+      target: WriteTarget,
+    ) => Effect.Effect<PostCreated, WriteRejected | RepositoryError>;
+    /** Delete a post if present, checking any supplied swaps. */
+    readonly remove: (
+      target: WriteTarget,
+    ) => Effect.Effect<
+      { readonly commit?: CommitMeta },
+      WriteRejected | RepositoryError
+    >;
     /**
      * Read a post at the committed head. With a CID, return the post only if
      * its current version matches that CID. Return null when no post matches.
@@ -189,11 +212,20 @@ export class PdsRepository extends Context.Service<
 
         const readSnapshot = readHead.pipe(Effect.flatMap(open));
 
-        const create = Effect.fn("PdsRepository.create")(
-          function* (
-            post: TextPost,
-            requestedKey: string | undefined,
+        const write = Effect.fn("PdsRepository.write")(
+          function* <A>(
             swap: string | undefined,
+            prepare: (snapshot: SignedRepo.Snapshot) => Effect.Effect<
+              {
+                readonly staged: SignedRepo.StagedWrite | null;
+                readonly result: A;
+              },
+              | WriteRejected
+              | SignedRepo.RepositoryError
+              | SignedRepo.RecordAlreadyExists
+              | SignedRepo.RecordNotFound
+              | Schema.SchemaError
+            >,
           ) {
             const head = yield* readHead;
 
@@ -201,15 +233,21 @@ export class PdsRepository extends Context.Service<
               return yield* new WriteRejected({ code: "InvalidSwap" });
 
             const snapshot = yield* open(head);
+            const { staged, result } = yield* prepare(snapshot);
 
-            const staged = yield* stageCommit(
-              did,
-              key,
-              snapshot,
-              post,
-              requestedKey,
-              tids,
-            );
+            if (staged === null) return result;
+
+            const time = DateTime.formatIso(yield* DateTime.now);
+
+            const event = yield* encodeCommitBody({
+              ...staged.diff,
+              time,
+              rebase: false,
+              tooBig: false,
+              blobs: [],
+            });
+
+            const commit = staged.diff.commit.toString();
 
             const stillAtHead = sql`EXISTS (SELECT 1 FROM pds_repo WHERE id = 1 AND cid IS ${head.cid})`;
             const chunks = [];
@@ -231,15 +269,15 @@ export class PdsRepository extends Context.Service<
             const updated = yield* atomic(sql, [
               sql`DELETE FROM pds_repo_snapshot WHERE ${stillAtHead}`,
               ...chunks,
-              sql`INSERT INTO pds_repo_event (body) SELECT ${staged.event} WHERE ${stillAtHead}`,
-              sql`UPDATE pds_repo SET cid = ${staged.result.commit.cid}, car = NULL
+              sql`INSERT INTO pds_repo_event (body) SELECT ${event} WHERE ${stillAtHead}`,
+              sql`UPDATE pds_repo SET cid = ${commit}, car = NULL
                 WHERE id = 1 AND cid IS ${head.cid} RETURNING cid`,
             ]);
 
             if (updated.at(-1)?.length === 0)
               return yield* new WriteRejected({ code: "RepoBusy" });
 
-            return staged.result;
+            return result;
           },
           (effect) => writer.withPermit(effect),
           Effect.catchTags({
@@ -249,8 +287,95 @@ export class PdsRepository extends Context.Service<
               Effect.fail(new RepositoryError({ cause })),
             SignedRecordAlreadyExists: () =>
               Effect.fail(new WriteRejected({ code: "RecordAlreadyExists" })),
+            SignedRecordNotFound: (cause) =>
+              Effect.fail(new RepositoryError({ cause })),
           }),
         );
+
+        const postWritten = (
+          rkey: string,
+          staged: SignedRepo.StagedCreate | SignedRepo.StagedUpdate,
+        ) => ({
+          uri: `at://${did}/${PostCollection}/${rkey}`,
+          cid: staged.recordCid.toString(),
+          commit: commitMeta(staged.diff),
+          validationStatus: "valid" as const,
+        });
+
+        const create = (post: TextPost, requestedKey?: string, swap?: string) =>
+          write(
+            swap,
+            Effect.fnUntraced(function* (snapshot) {
+              const rkey =
+                requestedKey ?? (yield* tids.next(snapshot.head?.rev));
+
+              const staged = yield* snapshot.stageCreate(
+                key,
+                PostCollection,
+                rkey,
+                post,
+              );
+
+              return { staged, result: postWritten(rkey, staged) };
+            }),
+          );
+
+        const put = (
+          post: TextPost,
+          { rkey, swapCommit, swapRecord }: WriteTarget,
+        ) =>
+          write(
+            swapCommit,
+            Effect.fnUntraced(function* (snapshot) {
+              const existing = yield* snapshot.getRecord(PostCollection, rkey);
+
+              if (
+                swapRecord !== undefined &&
+                (existing?.cid.toString() ?? null) !== swapRecord
+              )
+                return yield* new WriteRejected({ code: "InvalidSwap" });
+
+              const staged =
+                existing === null
+                  ? yield* snapshot.stageCreate(key, PostCollection, rkey, post)
+                  : yield* snapshot.stageUpdate(
+                      key,
+                      PostCollection,
+                      rkey,
+                      post,
+                    );
+
+              return { staged, result: postWritten(rkey, staged) };
+            }),
+          );
+
+        const remove = ({ rkey, swapCommit, swapRecord }: WriteTarget) =>
+          write(
+            swapCommit,
+            Effect.fnUntraced(function* (snapshot) {
+              if (swapRecord !== undefined) {
+                const existing = yield* snapshot.getRecord(
+                  PostCollection,
+                  rkey,
+                );
+
+                if ((existing?.cid.toString() ?? null) !== swapRecord)
+                  return yield* new WriteRejected({ code: "InvalidSwap" });
+              }
+
+              const staged = yield* snapshot.stageDelete(
+                key,
+                PostCollection,
+                rkey,
+              );
+
+              return {
+                staged,
+                result:
+                  staged === null ? {} : { commit: commitMeta(staged.diff) },
+              };
+            }),
+          );
 
         const getRecord = Effect.fn("PdsRepository.getRecord")(
           function* (rkey: string, pinnedCid?: string) {
@@ -348,6 +473,8 @@ export class PdsRepository extends Context.Service<
           did,
           handle,
           create,
+          put,
+          remove,
           getRecord,
           listRecords,
           snapshot: readHead.pipe(Effect.map(({ car }) => car)),
@@ -372,41 +499,7 @@ const readPost = Effect.fnUntraced(function* (
   };
 });
 
-const stageCommit = Effect.fnUntraced(function* (
-  did: string,
-  key: SignedRepo.SigningKey,
-  previous: SignedRepo.Snapshot,
-  post: TextPost,
-  requestedKey: string | undefined,
-  tids: Tid.Generator["Service"],
-) {
-  const rkey = requestedKey ?? (yield* tids.next(previous.head?.rev));
-
-  const { snapshot, diff, recordCid } = yield* previous.stageCreate(
-    key,
-    PostCollection,
-    rkey,
-    post,
-  );
-
-  const time = DateTime.formatIso(yield* DateTime.now);
-
-  const event = yield* encodeCommitBody({
-    ...diff,
-    time,
-    rebase: false,
-    tooBig: false,
-    blobs: [],
-  });
-
-  return {
-    snapshot,
-    event,
-    result: {
-      uri: `at://${did}/${PostCollection}/${rkey}`,
-      cid: recordCid.toString(),
-      commit: { cid: diff.commit.toString(), rev: diff.rev },
-      validationStatus: "valid" as const,
-    },
-  };
+const commitMeta = (diff: SignedRepo.RepoDiff): CommitMeta => ({
+  cid: diff.commit.toString(),
+  rev: diff.rev,
 });

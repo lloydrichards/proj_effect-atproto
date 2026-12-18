@@ -26,7 +26,8 @@ const defaultLimit = Effect.succeed(30);
 /**
  * Read the latest indexed posts across both PDSes. Request 1 through 100
  * posts or omit the limit to receive up to 30. Equal creation times are
- * ordered by AT URI.
+ * ordered by AT URI. Send the response cursor with the same limit for the next
+ * page. The final page omits the cursor.
  */
 export const getTimeline = Xrpc.query("com.example.appview.getTimeline", {
   params: Schema.Struct({
@@ -36,7 +37,13 @@ export const getTimeline = Xrpc.query("com.example.appview.getTimeline", {
       Schema.withDecodingDefaultKey(defaultLimit),
       Schema.withConstructorDefault(defaultLimit),
     ),
+    cursor: Schema.optionalKey(Schema.String),
   }),
-  output: XrpcBody.json(Schema.Struct({ posts: Schema.Array(TimelinePost) })),
-  errors: ["InternalServerError"],
+  output: XrpcBody.json(
+    Schema.Struct({
+      posts: Schema.Array(TimelinePost),
+      cursor: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  errors: ["InvalidCursor", "InternalServerError"],
 });

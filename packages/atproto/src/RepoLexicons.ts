@@ -45,6 +45,28 @@ export const endpoints = {
       errors: ["InvalidSwap"],
     },
   ),
+  "com.atproto.repo.deleteRecord": Xrpc.procedure(
+    "com.atproto.repo.deleteRecord",
+    {
+      input: XrpcBody.json(
+        Schema.Struct({
+          repo: Syntax.AtIdentifier,
+          collection: Syntax.Nsid,
+          rkey: Syntax.RecordKey,
+          swapRecord: Schema.optionalKey(Syntax.Cid),
+          swapCommit: Schema.optionalKey(Syntax.Cid),
+        }),
+      ),
+      output: XrpcBody.json(
+        Schema.Struct({
+          commit: Schema.optionalKey(
+            Schema.Struct({ cid: Syntax.Cid, rev: Tid }),
+          ),
+        }),
+      ),
+      errors: ["InvalidSwap"],
+    },
+  ),
   "com.atproto.repo.getRecord": Xrpc.query("com.atproto.repo.getRecord", {
     params: Schema.Struct({
       repo: Syntax.AtIdentifier,
@@ -87,6 +109,34 @@ export const endpoints = {
         ),
       }),
     ),
+  }),
+  "com.atproto.repo.putRecord": Xrpc.procedure("com.atproto.repo.putRecord", {
+    input: XrpcBody.json(
+      Schema.Struct({
+        repo: Syntax.AtIdentifier,
+        collection: Syntax.Nsid,
+        rkey: Syntax.RecordKey.check(
+          Schema.makeFilter((value) => utf8.encode(value).byteLength <= 512, {
+            description: "at most 512 UTF-8 bytes",
+          }),
+        ),
+        validate: Schema.optionalKey(Schema.Boolean),
+        record: LexiconJson.JsonObject,
+        swapRecord: Schema.optionalKey(Schema.NullOr(Syntax.Cid)),
+        swapCommit: Schema.optionalKey(Syntax.Cid),
+      }),
+    ),
+    output: XrpcBody.json(
+      Schema.Struct({
+        uri: Syntax.AtUri,
+        cid: Syntax.Cid,
+        commit: Schema.optionalKey(
+          Schema.Struct({ cid: Syntax.Cid, rev: Tid }),
+        ),
+        validationStatus: Schema.optionalKey(Schema.String),
+      }),
+    ),
+    errors: ["InvalidSwap"],
   }),
   "com.atproto.sync.getRepo": Xrpc.query("com.atproto.sync.getRepo", {
     params: Schema.Struct({

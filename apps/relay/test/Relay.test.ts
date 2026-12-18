@@ -24,7 +24,12 @@ import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 import { Socket } from "effect/socket";
 import { SqlClient } from "effect/sql";
 import { expect, it, vi } from "vitest";
-import { createRecord, PostCollection } from "../../pds/src/pds/Contract.js";
+import {
+  createRecord,
+  deleteRecord,
+  PostCollection,
+  putRecord,
+} from "../../pds/src/pds/Contract.js";
 import { localSession } from "../../pds/src/pds/LocalSession.js";
 import { PdsRepository } from "../../pds/src/pds/Repository.js";
 import { PdsRoutes } from "../../pds/src/pds/Routes.js";
@@ -63,7 +68,7 @@ const startPds = Effect.fn("Test.startPds")(function* (
   directory: string,
   label: "a" | "b",
 ) {
-  const did = "did:plc:" + Text.repeat(label, 24);
+  const did = `did:plc:${Text.repeat(label, 24)}` as const;
   const key = yield* Effect.promise(() => Secp256k1Keypair.create());
 
   const repo = PdsRepository.layer({ did, key }).pipe(
@@ -295,7 +300,7 @@ it("resumes each PDS independently and replays a single Relay sequence after res
     ),
   ));
 
-it("backfills a pruned gap and resumes from the matching upstream commit after restart", () =>
+it("backfills edits and deletes across a pruned gap and resumes from the matched head", () =>
   run(
     Effect.scoped(
       Effect.gen(function* () {
@@ -306,6 +311,7 @@ it("backfills a pruned gap and resumes from the matching upstream commit after r
         const source = yield* startPds(directory, "a");
         const database = directory + "/relay.sqlite";
         const first = yield* post(source, "First retained update");
+        const doomed = yield* post(source, "To be deleted");
 
         yield* Effect.scoped(
           Effect.gen(function* () {
@@ -315,14 +321,48 @@ it("backfills a pruned gap and resumes from the matching upstream commit after r
               new Connections(),
             );
 
-            const [event] = yield* replay(relay, 1);
+            const events = yield* replay(relay, 2);
 
-            expect(event?.commit.toString()).toBe(first.commit.cid);
+            expect(events[1]?.commit.toString()).toBe(doomed.commit.cid);
           }),
         );
 
-        const missing = yield* post(source, "Pruned update");
-        const queued = yield* post(source, "Queued after the gap");
+        const xrpc = yield* XrpcClient;
+        const prefixLength = `at://${source.did}/${PostCollection}/`.length;
+
+        const authorized = Effect.provideService(FetchHttpClient.RequestInit, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+
+        const edited = yield* xrpc
+          .procedure(putRecord, {
+            origin: source.origin,
+            input: {
+              repo: source.did,
+              collection: PostCollection,
+              rkey: Text.slice(first.uri, prefixLength),
+              swapRecord: first.cid,
+              record: {
+                $type: PostCollection,
+                text: "Pruned edit",
+                createdAt: "2026-12-17T00:00:00Z",
+              },
+            },
+          })
+          .pipe(authorized);
+
+        yield* xrpc
+          .procedure(deleteRecord, {
+            origin: source.origin,
+            input: {
+              repo: source.did,
+              collection: PostCollection,
+              rkey: Text.slice(doomed.uri, prefixLength),
+              swapRecord: doomed.cid,
+            },
+          })
+          .pipe(authorized);
+
         const tip = yield* post(source, "Current snapshot head");
 
         const upstreamDb = yield* Layer.build(
@@ -331,34 +371,46 @@ it("backfills a pruned gap and resumes from the matching upstream commit after r
 
         const sql = Context.get(upstreamDb, SqlClient.SqlClient);
 
-        yield* sql`DELETE FROM pds_repo_event WHERE seq = 2`;
+        yield* sql`DELETE FROM pds_repo_event WHERE seq = 3`;
 
         yield* Effect.scoped(
           Effect.gen(function* () {
             const sockets = new Connections();
             const relay = yield* startRelay(database, [source], sockets);
-            const [, recovered] = yield* replay(relay, 2);
+            const [, , recovered] = yield* replay(relay, 3);
 
             if (recovered === undefined)
               return yield* Effect.die("Expected a recovered update.");
 
-            expect(sockets.attempts(source.origin)).toEqual(["1"]);
+            expect(sockets.attempts(source.origin)).toEqual(["2"]);
             expect(recovered.commit.toString()).toBe(tip.commit.cid);
-            expect(recovered.since).toBe(first.commit.rev);
+            expect(recovered.since).toBe(doomed.commit.rev);
             expect(
-              new Set(Arr.map(recovered.ops, (op) => op.cid.toString())),
-            ).toEqual(new Set([missing.cid, queued.cid, tip.cid]));
+              new Set(
+                Arr.map(
+                  recovered.ops,
+                  (op) => `${op.action}:${String(op.cid)}`,
+                ),
+              ),
+            ).toEqual(
+              new Set([
+                `update:${edited.cid}`,
+                "delete:null",
+                `create:${tip.cid}`,
+              ]),
+            );
           }),
         );
 
         const sockets = new Connections();
         const relay = yield* startRelay(database, [source], sockets);
         const next = yield* post(source, "New update after recovery");
-        const events = yield* replay(relay, 3);
+        const events = yield* replay(relay, 4);
 
-        expect(sockets.attempts(source.origin)).toEqual(["4"]);
+        expect(sockets.attempts(source.origin)).toEqual(["5"]);
         expect(Arr.map(events, ({ commit }) => commit.toString())).toEqual([
           first.commit.cid,
+          doomed.commit.cid,
           tip.commit.cid,
           next.commit.cid,
         ]);

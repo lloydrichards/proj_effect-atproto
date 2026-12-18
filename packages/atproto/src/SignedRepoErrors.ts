@@ -22,3 +22,10 @@ export class RecordAlreadyExists extends Data.TaggedError(
 )<{
   readonly path: string;
 }> {}
+
+/**
+ * An update could not find the record at `path`.
+ */
+export class RecordNotFound extends Data.TaggedError("SignedRecordNotFound")<{
+  readonly path: string;
+}> {}

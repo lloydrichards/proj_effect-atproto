@@ -70,6 +70,7 @@
         "@atproto/crypto": "0.5.9",
         "@atproto/oauth-provider": "0.30.1",
         "@atproto/oauth-types": "0.9.1",
+        "@atproto/repo": "0.12.2",
         "@effect/platform-bun": "4.2.0",
         "@effect/sql-sqlite-bun": "4.2.0",
         "@repo/domain": "workspace:*",
@@ -78,7 +79,6 @@
         "effect-atproto": "workspace:*",
       },
       "devDependencies": {
-        "@atproto/repo": "0.12.2",
         "@repo/config-typescript": "workspace:*",
         "@types/bun": "^1.4.4",
         "vitest": "^5.1.0",
@@ -89,6 +89,7 @@
       "version": "0.0.0",
       "dependencies": {
         "@atproto/crypto": "0.5.9",
+        "@atproto/repo": "0.12.2",
         "@effect/platform-bun": "4.2.0",
         "@effect/sql-sqlite-bun": "4.2.0",
         "@repo/domain": "workspace:*",
@@ -108,18 +109,22 @@
       "dependencies": {
         "@atproto/lex-cbor": "0.1.13",
         "@atproto/lex-data": "0.1.13",
-        "@atproto/repo": "0.12.2",
       },
       "devDependencies": {
         "@atproto/crypto": "0.5.9",
+        "@atproto/repo": "0.12.2",
         "@repo/config-typescript": "workspace:*",
         "@types/node": "26.6.12",
         "effect": "4.2.0",
         "vitest": "^5.1.0",
       },
       "peerDependencies": {
+        "@atproto/repo": "0.12.2",
         "effect": "4.2.0",
       },
+      "optionalPeers": [
+        "@atproto/repo",
+      ],
     },
     "packages/config-typescript": {
       "name": "@repo/config-typescript",

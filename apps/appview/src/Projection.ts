@@ -19,16 +19,16 @@ export class InvalidCommit extends Data.TaggedError("AppViewInvalidCommit")<{
 const decodePost = Schema.decodeEffect(LexCbor.from(TextPost));
 
 /**
- * Read each new text post from the CAR diff supplied by the trusted Relay.
+ * Project text-post upserts and removals from a commit verified by the Relay.
  */
 export const projectPosts = Effect.fn("AppView.projectPosts")(function* (
   event: Commit,
 ) {
-  const creates = Arr.filter(event.ops, (op) =>
+  const ops = Arr.filter(event.ops, (op) =>
     Text.startsWith(op.path, `${PostCollection}/`),
   );
 
-  if (creates.length === 0) return [];
+  if (ops.length === 0) return { posts: [], deleted: [] };
 
   const archive = yield* Car.read(event.blocks, { cborOnly: true }).pipe(
     Effect.mapError(
@@ -44,27 +44,36 @@ export const projectPosts = Effect.fn("AppView.projectPosts")(function* (
       message: "The first CAR root differs from the event's commit CID.",
     });
 
-  return yield* Effect.forEach(
-    creates,
-    Effect.fn("AppView.projectPost")(function* (op) {
-      const block = archive.get(op.cid);
+  const posts: Array<TimelinePost> = [];
+  const deleted: Array<string> = [];
 
-      if (Option.isNone(block))
-        return yield* new InvalidCommit({
-          message: "The CAR is missing the created post's block.",
-        });
+  for (const op of ops) {
+    const uri = `at://${event.repo}/${op.path}`;
 
-      const { text, createdAt } = yield* decodePost(block.value, {
-        onExcessProperty: "error",
+    if (op.action === "delete") {
+      deleted.push(uri);
+      continue;
+    }
+
+    const block = archive.get(op.cid);
+
+    if (Option.isNone(block))
+      return yield* new InvalidCommit({
+        message: "The CAR is missing the written post's block.",
       });
 
-      return {
-        uri: "at://" + event.repo + "/" + op.path,
-        cid: String(op.cid),
-        author: event.repo,
-        text,
-        createdAt,
-      } satisfies TimelinePost;
-    }),
-  );
+    const { text, createdAt } = yield* decodePost(block.value, {
+      onExcessProperty: "error",
+    });
+
+    posts.push({
+      uri,
+      cid: op.cid.toString(),
+      author: event.repo,
+      text,
+      createdAt,
+    });
+  }
+
+  return { posts, deleted };
 });

@@ -8,10 +8,15 @@ import type * as Car from "./Car.js";
 import type * as LexCbor from "./LexCbor.js";
 import {
   type RecordAlreadyExists,
+  type RecordNotFound,
   RepositoryError,
 } from "./SignedRepoErrors.js";
 
-export { RecordAlreadyExists, RepositoryError } from "./SignedRepoErrors.js";
+export {
+  RecordAlreadyExists,
+  RecordNotFound,
+  RepositoryError,
+} from "./SignedRepoErrors.js";
 
 /**
  * A committed repository head. `data` identifies the root of its signed MST.
@@ -49,41 +54,81 @@ export interface RecordPage {
 }
 
 /**
- * The signed state and advertised writes of a create-only repository event.
+ * A record operation in a signed repository diff. Updates and deletes can
+ * include the previous record CID. Deletes carry a null current CID.
+ */
+export type RecordOperation =
+  | {
+      readonly action: "create";
+      readonly path: string;
+      readonly cid: LexCbor.CidLink;
+    }
+  | {
+      readonly action: "update";
+      readonly path: string;
+      readonly cid: LexCbor.CidLink;
+      readonly prev?: LexCbor.CidLink;
+    }
+  | {
+      readonly action: "delete";
+      readonly path: string;
+      readonly cid: null;
+      readonly prev?: LexCbor.CidLink;
+    };
+
+/**
+ * The signed state and advertised operations of a repository event.
  * `blocks` is the incremental CAR rooted at `commit`.
  */
-export interface CreateDiff {
+export interface RepoDiff {
   readonly repo: string;
   readonly commit: LexCbor.CidLink;
   readonly rev: string;
   readonly since: string | null;
   readonly prevData?: LexCbor.CidLink;
-  readonly ops: ReadonlyArray<{
-    readonly action: "create";
-    readonly path: string;
-    readonly cid: LexCbor.CidLink;
-  }>;
+  readonly ops: ReadonlyArray<RecordOperation>;
   readonly blocks: Uint8Array;
+}
+
+/**
+ * A repository diff whose operations are all record creations.
+ */
+export interface CreateDiff extends RepoDiff {
+  readonly ops: ReadonlyArray<
+    Extract<RecordOperation, { readonly action: "create" }>
+  >;
 }
 
 /**
  * The result of staging one record creation. Persist the full snapshot and
  * its corresponding diff together before publishing the update.
  */
-export interface StagedCreate {
-  readonly snapshot: Uint8Array;
+export interface StagedCreate extends StagedWrite {
   readonly diff: CreateDiff;
   readonly recordCid: LexCbor.CidLink;
 }
 
 /**
- * A complete verified snapshot and its derived create-only transition from
+ * A signed change that can be persisted with its full snapshot.
+ */
+export interface StagedWrite {
+  readonly snapshot: Uint8Array;
+  readonly diff: RepoDiff;
+}
+
+/**
+ * A replacement of an existing record, including its new content CID.
+ * An identical replacement yields a commit with an empty operation list.
+ */
+export interface StagedUpdate extends StagedWrite {
+  readonly recordCid: LexCbor.CidLink;
+}
+
+/**
+ * A complete verified snapshot and its derived transition from
  * the caller's last verified state.
  */
-export interface RecoveredSnapshot {
-  readonly snapshot: Uint8Array;
-  readonly diff: CreateDiff;
-}
+export interface RecoveredSnapshot extends StagedWrite {}
 
 /**
  * An account's immutable repository view, backed by a hash-checked CAR snapshot.
@@ -122,6 +167,21 @@ export interface Snapshot {
     rkey: string,
     record: LexMap,
   ) => Effect.Effect<StagedCreate, RepositoryError | RecordAlreadyExists>;
+
+  /** Stage a replacement of an existing record at the same repository path. */
+  readonly stageUpdate: (
+    key: SigningKey,
+    collection: string,
+    rkey: string,
+    record: LexMap,
+  ) => Effect.Effect<StagedUpdate, RepositoryError | RecordNotFound>;
+
+  /** Stage removal of a record. An absent record returns null without a commit. */
+  readonly stageDelete: (
+    key: SigningKey,
+    collection: string,
+    rkey: string,
+  ) => Effect.Effect<StagedWrite | null, RepositoryError>;
 }
 
 /**
@@ -143,7 +203,7 @@ export class Repository extends Context.Service<
     ) => Effect.Effect<Snapshot, RepositoryError>;
 
     /**
-     * Verify a create-only diff against a committed snapshot and trusted
+     * Verify a diff against a committed snapshot and trusted
      * signing key. Return the new snapshot after validating the signature,
      * continuity, and advertised record operations.
      */
@@ -151,11 +211,11 @@ export class Repository extends Context.Service<
       did: string,
       signingKey: string,
       snapshot: Uint8Array | null,
-      event: CreateDiff,
+      event: RepoDiff,
     ) => Effect.Effect<Uint8Array, RepositoryError>;
 
     /**
-     * Verify a full snapshot and derive a create-only diff against the last
+     * Verify a full snapshot and derive a diff against the last
      * verified CAR, or null for an empty baseline. Callers must match the
      * snapshot's commit CID and revision to an upstream event before using
      * its stream cursor.
@@ -169,8 +229,9 @@ export class Repository extends Context.Service<
   }
 >()("effect-atproto/SignedRepo/Repository") {
   /**
-   * Load the reference repository backend for MST changes, signing and proof
-   * verification. Each view uses an in-memory blockstore and Effect CAR framing.
+   * Load the optional `@atproto/repo` peer for MST changes, signing and proof
+   * verification. Install the peer before providing this layer. Each view uses
+   * an in-memory blockstore and Effect CAR framing.
    */
   static readonly layer = Layer.effect(
     Repository,
@@ -179,7 +240,8 @@ export class Repository extends Context.Service<
       catch: (cause) =>
         new RepositoryError({
           operation: "open",
-          message: "Could not load the signed repository backend.",
+          message:
+            "Could not load the signed repository backend. Install @atproto/repo to use SignedRepo.Repository.layer.",
           cause,
         }),
     }).pipe(

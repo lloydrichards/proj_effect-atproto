@@ -24,6 +24,8 @@ const pdsRoutes = new Map([
   ["/.well-known/did.json", "GET"],
   ["/.well-known/oauth-protected-resource", "GET"],
   ["/xrpc/com.atproto.repo.createRecord", "POST"],
+  ["/xrpc/com.atproto.repo.putRecord", "POST"],
+  ["/xrpc/com.atproto.repo.deleteRecord", "POST"],
 ]);
 
 const issuerRoutes = new Map([

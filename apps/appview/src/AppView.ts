@@ -59,8 +59,13 @@ const follow = Effect.fn("AppView.follow")(function* (origin: string) {
                 message: "The Relay sequence repeated or moved backwards.",
               });
 
-            const posts = yield* projectPosts(event);
-            yield* store.apply(cursor, { seq: event.seq, commitCid }, posts);
+            const { posts, deleted } = yield* projectPosts(event);
+            yield* store.apply(
+              cursor,
+              { seq: event.seq, commitCid },
+              posts,
+              deleted,
+            );
             cursor = event.seq;
           }),
         ),
@@ -99,13 +104,19 @@ const Handlers = XrpcServer.handlers(Timeline, (builder) =>
     Effect.fn("AppView.getTimeline")(function* ({ params }) {
       const store = yield* AppViewStore;
 
-      const posts = yield* store
-        .timeline(params.limit)
-        .pipe(Effect.mapError(() => XrpcServer.error("InternalServerError")));
-
-      return { posts };
+      return yield* store
+        .timeline(params.limit, params.cursor)
+        .pipe(
+          Effect.mapError((cause) =>
+            XrpcServer.error(
+              Predicate.isTagged(cause, "InvalidTimelineCursor")
+                ? "InvalidCursor"
+                : "InternalServerError",
+            ),
+          ),
+        );
     }),
-    { errorStatus: { InternalServerError: 500 } },
+    { errorStatus: { InvalidCursor: 400, InternalServerError: 500 } },
   ),
 );
 

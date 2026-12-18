@@ -8,7 +8,13 @@
     "dist/**/*.d.ts"
   ],
   "peerDependencies": {
+    "@atproto/repo": "0.12.2",
     "effect": "4.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@atproto/repo": {
+      "optional": true
+    }
   },
   "version": "0.0.0",
   "type": "module",
@@ -42,12 +48,12 @@
   },
   "dependencies": {
     "@atproto/lex-cbor": "0.1.13",
-    "@atproto/lex-data": "0.1.13",
-    "@atproto/repo": "0.12.2"
+    "@atproto/lex-data": "0.1.13"
   },
   "devDependencies": {
     "effect": "4.2.0",
     "@atproto/crypto": "0.5.9",
+    "@atproto/repo": "0.12.2",
     "@repo/config-typescript": "workspace:*",
     "@types/node": "26.6.12",
     "vitest": "^5.1.0"
